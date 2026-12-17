@@ -9,6 +9,8 @@
 // @grant        none
 // @noframes
 // @run-at       document-start
+// @updateURL    https://raw.githubusercontent.com/euronymous1605/Hexed-AK-47-5.0-Plugin/main/hexed-ak47.user.js
+// @downloadURL  https://raw.githubusercontent.com/euronymous1605/Hexed-AK-47-5.0-Plugin/main/hexed-ak47.user.js
 // ==/UserScript==
 
 (function () {
