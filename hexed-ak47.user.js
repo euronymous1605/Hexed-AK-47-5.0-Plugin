@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.0
-// @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation in one script, with each game's buttons in the Hexed Game Hub bar.
+// @version      5.1
+// @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
 // @match        *://*.miplanetgame.com/*
@@ -2949,6 +2949,7 @@ function akRoomAutomation() {
     let elapsedMs = 0;
     let lastTickTime = 0;
     let candyCount = 0;
+    let mudCount = 0;
     let upvoteCount = 0;
     let votedInCurrentRoom = false;
     let lastRoomNameEl = null;
@@ -2962,6 +2963,7 @@ function akRoomAutomation() {
             sessionStorage.setItem(STORE_KEY, JSON.stringify({
                 running: isRunning,
                 candy: candyCount,
+                mud: mudCount,
                 upvotes: upvoteCount,
                 elapsed: getCurrentRuntimeMs()
             }));
@@ -3248,7 +3250,7 @@ function akRoomAutomation() {
         startStopBtn.style.setProperty('visibility', 'visible', 'important');
         startStopBtn.style.setProperty('opacity', '1', 'important');
         startStopBtn.style.setProperty('pointer-events', 'auto', 'important');
-        statsEl.textContent = `C:${candyCount} | U:${upvoteCount}`;
+        statsEl.textContent = `C:${candyCount} | M:${mudCount} | U:${upvoteCount}`;
         runtimeEl.textContent = `Runtime: ${formatRuntime(getCurrentRuntimeMs())}`;
 
         const bits = [];
@@ -3411,6 +3413,40 @@ function akRoomAutomation() {
         }
     };
 
+    // --- Mud (the game's "dirt spots" on pads) ---
+    // Each spot is its own request to the server, and the server says "slow down"
+    // if they come too fast, so spots are cleaned one at a time with a short gap.
+    let mudGapMs = 350;
+    const mudSpots = () => [...document.querySelectorAll('#mp-pad-cleaning > button.mp-scuff')]
+        .filter((btn) => btn.isConnected && !btn.disabled && !btn.hasAttribute('aria-busy'));
+
+    const cleanAllMud = async (myRun, maxMs = 12000) => {
+        const endAt = performance.now() + maxMs;
+        while (alive(myRun) && performance.now() < endAt) {
+            const layer = document.getElementById('mp-pad-cleaning');
+            if (!layer || layer.hidden) return;
+            const btn = mudSpots()[0];
+            if (!btn) return;
+
+            btn.click();
+            lastBeat = Date.now();
+
+            // Wait for the game to answer: the spot is removed when it's cleaned.
+            const waitUntil = performance.now() + 4000;
+            while (alive(myRun) && btn.isConnected && performance.now() < waitUntil) {
+                await sleep(100);
+            }
+            if (!btn.isConnected) {
+                mudCount++;
+                refreshLabels();
+                mudGapMs = Math.max(350, mudGapMs - 50);   // going fine: ease back to normal speed
+            } else {
+                mudGapMs = Math.min(2500, mudGapMs * 2);    // not cleaned (probably "slow down"): back off
+            }
+            await sleep(mudGapMs);
+        }
+    };
+
     // --- Auto-Rate Logic ---
     const isVoteAlreadyActive = (voteBtn) => {
         if (!voteBtn) return false;
@@ -3475,6 +3511,9 @@ function akRoomAutomation() {
     // --- One room cycle ---
     const doOneCycle = async (myRun) => {
         await sweepCandyCanesWindow(myRun, 1100, 150);
+        if (!alive(myRun)) return;
+
+        await cleanAllMud(myRun);
         if (!alive(myRun)) return;
 
         await upvoteCurrentPad(myRun);
@@ -3626,6 +3665,7 @@ function akRoomAutomation() {
     const saved = loadState();
     if (saved) {
         candyCount = saved.candy || 0;
+        mudCount = saved.mud || 0;
         upvoteCount = saved.upvotes || 0;
         elapsedMs = saved.elapsed || 0;
         refreshLabels();
