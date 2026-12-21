@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.6
+// @version      5.8
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '5.6', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '5.8', hubBar: HX_HUBBAR };
 
 // ===== 1. Play Check =====
 function akPlayCheck() {
@@ -3052,7 +3052,7 @@ function akRoomAutomation() {
     // C / U / M switches: Candy canes, Upvotes, Mud. All on by default; remembered.
     const TOGGLE_KEY = 'hexedRoomAutomationToggles';
     const toggles = (() => {
-        const t = { candy: true, upvote: true, mud: true };
+        const t = { candy: true, upvote: true, mud: true, sayRates: true };
         try { Object.assign(t, JSON.parse(localStorage.getItem(TOGGLE_KEY) || '{}')); } catch (_) {}
         return t;
     })();
@@ -3276,9 +3276,44 @@ function akRoomAutomation() {
         return b;
     });
 
+    // "doing rates" message switch (its own row, so C U M stays C U M)
+    const sayRow = document.createElement('div');
+    Object.assign(sayRow.style, { display: 'flex' });
+    const sayBtn = document.createElement('button');
+    sayBtn.type = 'button';
+    sayBtn.dataset.tmHubControl = '1';
+    sayBtn.textContent = 'Say "doing rates"';
+    Object.assign(sayBtn.style, {
+        flex: '1', height: '24px', borderRadius: '4px', cursor: 'pointer',
+        fontFamily: 'monospace', fontWeight: 'bold', fontSize: '11px', outline: 'none',
+        transition: 'background-color .2s ease, color .2s ease, border-color .2s ease'
+    });
+    [['display', 'flex'], ['align-items', 'center'], ['justify-content', 'center'],
+     ['padding', '0'], ['margin', '0'], ['min-width', '0'], ['min-height', '0'],
+     ['line-height', '1'], ['text-align', 'center'], ['box-sizing', 'border-box']
+    ].forEach(([k, v]) => sayBtn.style.setProperty(k, v, 'important'));
+    const paintSay = () => {
+        const on = toggles.sayRates;
+        sayBtn.style.background = on ? '#6d28d9' : '#1f1f29';
+        sayBtn.style.border = `1px solid ${on ? '#a78bfa' : '#3f3f4f'}`;
+        sayBtn.style.color = on ? '#f5f3ff' : '#6b6b80';
+        sayBtn.setAttribute('aria-pressed', String(on));
+        sayBtn.title = `Say "doing rates" once when other players are in the room: ${on ? 'ON' : 'OFF'}`;
+    };
+    paintSay();
+    sayBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.isTrusted) return;
+        toggles.sayRates = !toggles.sayRates;
+        try { localStorage.setItem(TOGGLE_KEY, JSON.stringify(toggles)); } catch (_) {}
+        paintSay();
+    });
+    sayRow.append(sayBtn);
+
     headerRow.append(titleEl, closeBtn);
     actionRow.append(startStopBtn, statsEl);
-    popup.append(headerRow, actionRow, toggleRow, runtimeEl, statusEl);
+    popup.append(headerRow, actionRow, toggleRow, sayRow, runtimeEl, statusEl);
     document.body.appendChild(popup);
 
     const getRoomNameAnchor = () => {
@@ -3375,6 +3410,7 @@ function akRoomAutomation() {
         if (!actionRow.contains(startStopBtn)) actionRow.prepend(startStopBtn);
         if (!actionRow.contains(statsEl)) actionRow.append(statsEl);
         if (!popup.contains(toggleRow)) actionRow.after(toggleRow);
+        if (!popup.contains(sayRow)) toggleRow.after(sayRow);
         if (!popup.contains(runtimeEl)) popup.append(runtimeEl);
         if (!popup.contains(statusEl)) popup.append(statusEl);
 
@@ -3567,11 +3603,26 @@ function akRoomAutomation() {
     };
 
     // --- Pad sweep: candy canes and mud ("dirt spots") ---
-    // Picks things up in screen order, coming down from the Random button: the ones
-    // highest up first, and on each row the one nearest the Random button first. One at a time, fast: click, wait for the game's
+    // Picks things up across the pad's diamond floor: starting at the top corner, down
+    // toward the left corner, then working across toward the right corner. (Strips that
+    // run along the top-left edge, from that edge toward the right corner; each strip is
+    // done from its top end down to its left end.) One at a time, fast: click, wait for the game's
     // answer, short gap, next. Anything the server refuses ("slow down") is retried.
-    const STEP_GAP_MS = 90;
-    const ROW_PX = 24;   // things this close in height count as the same row
+    const STEP_GAP_MS = 110;   // gap between pickups
+    const STRIP = 0.12;  // strip width, as a share of the floor (12%)
+
+    // The pad floor's diamond: top, left and right corners, from the layer the game
+    // draws the pickups on (it covers the room), or from the pickups themselves.
+    const floorBox = (targets) => {
+        for (const id of ['mp-pad-cleaning', 'mp-candy-canes']) {
+            const el = document.getElementById(id);
+            const r = el && !el.hidden ? el.getBoundingClientRect() : null;
+            if (r && r.width > 40 && r.height > 40) return r;
+        }
+        const xs = targets.map((t) => t.r.left + t.r.width / 2), ys = targets.map((t) => t.r.top + t.r.height / 2);
+        const left = Math.min(...xs), top = Math.min(...ys);
+        return { left, top, width: Math.max(1, Math.max(...xs) - left), height: Math.max(1, Math.max(...ys) - top) };
+    };
 
     const mudSpots = () => {
         const layer = document.getElementById('mp-pad-cleaning');
@@ -3585,17 +3636,21 @@ function akRoomAutomation() {
         const list = [];
         if (want.candy) caneButtons().forEach((b) => list.push({ btn: b, kind: 'candy' }));
         if (want.mud) mudSpots().forEach((b) => list.push({ btn: b, kind: 'mud' }));
-        return list
+        const items = list
             .filter((t) => t.btn.isConnected)
-            .map((t) => ({ ...t, r: t.btn.getBoundingClientRect() }))
-            .sort((a, b) => {
-                const dy = (a.r.top + a.r.height / 2) - (b.r.top + b.r.height / 2);
-                if (Math.abs(dy) > ROW_PX) return dy;                       // higher first
-                // same row: nearest to the Random button first
-                const rb = document.getElementById('random-room-button')?.getBoundingClientRect();
-                const startX = rb ? rb.left + rb.width / 2 : window.innerWidth;
-                return Math.abs(a.r.left + a.r.width / 2 - startX) - Math.abs(b.r.left + b.r.width / 2 - startX);
-            });
+            .map((t) => ({ ...t, r: t.btn.getBoundingClientRect() }));
+        if (!items.length) return items;
+        // Diamond coordinates: u runs from the top corner toward the left corner,
+        // v from the top corner toward the right corner (0 at top, 1 at the far corner).
+        const box = floorBox(items);
+        for (const t of items) {
+            const px = (t.r.left + t.r.width / 2) - (box.left + box.width / 2);
+            const py = (t.r.top + t.r.height / 2) - box.top;
+            t.u = py / box.height - px / box.width;
+            t.v = py / box.height + px / box.width;
+            t.strip = Math.floor(Math.max(0, t.v) / STRIP);
+        }
+        return items.sort((a, b) => (a.strip - b.strip) || (a.u - b.u));
     };
 
     // keepGoing(): whether to continue. want: { candy, mud }. minMs: keep watching at
@@ -3701,9 +3756,44 @@ function akRoomAutomation() {
         return true;
     };
 
+    // --- "doing rates": one message per room, only when other players are there ---
+    const RATES_MESSAGE = 'doing rates';
+    const greetedRooms = new Set();
+    const currentRoomId = () => { try { return typeof room !== 'undefined' && room ? room.owner : null; } catch (_) { return null; } };
+    const othersInRoom = () => {
+        try {
+            const id = currentRoomId();
+            if (!id || typeof players === 'undefined' || typeof me === 'undefined' || !me) return 0;
+            return players.filter((p) => p && p.room === id && p.id !== me.id).length;
+        } catch (_) { return 0; }
+    };
+    const sayDoingRates = async (myRun) => {
+        if (!toggles.sayRates) return;
+        const id = currentRoomId();
+        if (!id || greetedRooms.has(id)) return;
+        await sleep(400);                                   // split-second pause after arriving
+        if (!alive(myRun) || currentRoomId() !== id || othersInRoom() < 1) return;
+        const form = document.querySelector('.mp-chat-form');
+        const input = form && form.querySelector('input');
+        if (!form || !input) return;
+        if (input.getAttribute('aria-label') !== 'Pad message') return;   // in a whisper: don't send
+        if (input.value.trim()) return;                                   // you're typing: leave it alone
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, RATES_MESSAGE);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        if (typeof form.requestSubmit === 'function') form.requestSubmit();
+        else form.querySelector('button[type="submit"]')?.click();
+        greetedRooms.add(id);
+        LOG('said "' + RATES_MESSAGE + '" in room', id);
+        await sleep(150);
+    };
+
     // --- One room cycle ---
     const doOneCycle = async (myRun) => {
-        // Sweep the pad (candy canes + mud, from the top down, starting near the Random button), then vote.
+        await sayDoingRates(myRun);
+        if (!alive(myRun)) return;
+
+        // Sweep the pad (candy canes + mud: top corner -> left corner -> across to the right corner), then vote.
         while (sweepBusy && alive(myRun)) await sleep(40);     // let a sweep already going finish
         if (toggles.candy || toggles.mud) {
             await sweepPad(() => alive(myRun), { candy: toggles.candy, mud: toggles.mud }, 1100);
@@ -3742,7 +3832,7 @@ function akRoomAutomation() {
         if (quickBusy) return;
         quickBusy = true;
         try {
-            // Sweep candy canes + mud (from the top down, starting near the Random button), then vote.
+            // Sweep candy canes + mud (top corner -> left corner -> across to the right corner), then vote.
             await sweepPad(() => true, { candy: true, mud: true }, 0, 8000);
             const voteBtn = document.querySelector('button.room-vote-up');
             if (voteBtn && voteBtn.isConnected && !voteBtn.disabled && !isVoteAlreadyActive(voteBtn)) {
@@ -3777,7 +3867,16 @@ function akRoomAutomation() {
             }
             if (!alive(myRun)) break;
             lastBeat = Date.now();
-            await sleep(2350);
+            // Wait before the next cycle, but greet as soon as we land in the new room.
+            {
+                const until = performance.now() + 2350;
+                while (alive(myRun) && performance.now() < until) {
+                    if (toggles.sayRates && currentRoomId() && !greetedRooms.has(currentRoomId()) && othersInRoom() > 0) {
+                        await sayDoingRates(myRun);
+                    }
+                    await sleep(100);
+                }
+            }
         }
         LOG('loop exited, run', myRun);
     };
