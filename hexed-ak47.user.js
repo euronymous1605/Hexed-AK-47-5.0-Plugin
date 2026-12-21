@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.13
+// @version      5.14
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '5.13', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '5.14', hubBar: HX_HUBBAR };
 
 // ===== 1. Play Check =====
 function akPlayCheck() {
@@ -3908,10 +3908,13 @@ function akRoomAutomation() {
     // cane and cleans all the mud (top corner -> left corner -> across to the right corner),
     // then upvotes, in the pad you're in right now only. No box, no styling.
     const quickStyle = document.createElement('style');
+    // Invisible: no border, outline, shadow, background or tap flash, in any state.
     quickStyle.textContent = `
         .room-info-score { cursor: pointer !important; user-select: none !important; -webkit-user-select: none !important;
-                           pointer-events: auto !important; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
-        .room-info-score:focus, .room-info-score:focus-visible { outline: none !important; }
+                           pointer-events: auto !important; -webkit-tap-highlight-color: transparent !important; }
+        .room-info-score:hover, .room-info-score:active, .room-info-score:focus, .room-info-score:focus-visible {
+            outline: none !important; border-color: transparent !important; box-shadow: none !important; background: none !important;
+        }
     `;
     (document.head || document.documentElement).appendChild(quickStyle);
 
@@ -3957,20 +3960,16 @@ function akRoomAutomation() {
         e.stopPropagation();
         triggerQuick();
     }, true);
-    document.addEventListener('keydown', (e) => {
-        if (!onScore(e) || (e.key !== 'Enter' && e.key !== ' ')) return;
-        e.preventDefault();
-        e.stopPropagation();
-        triggerQuick();
-    }, true);
-    // Make the number a real (still invisible) button: focusable and announced as one.
-    setInterval(() => {
+    // Undo the role/tabindex an earlier version put on the number (that's what drew the frame).
+    const plainScore = () => {
         const score = document.querySelector('.room-info-score');
-        if (score && score.getAttribute('role') !== 'button') {
-            score.setAttribute('role', 'button');
-            score.setAttribute('tabindex', '0');
-        }
-    }, 1000);
+        if (!score) return;
+        if (score.getAttribute('role') === 'button') score.removeAttribute('role');
+        if (score.getAttribute('tabindex') === '0') score.removeAttribute('tabindex');
+        if (document.activeElement === score) score.blur();
+    };
+    plainScore();
+    setInterval(plainScore, 1000);
 
     // --- Main loop: an error in one cycle can never kill the loop ---
     const runLoop = async (myRun) => {
