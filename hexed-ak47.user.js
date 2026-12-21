@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.8
+// @version      5.9
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '5.8', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '5.9', hubBar: HX_HUBBAR };
 
 // ===== 1. Play Check =====
 function akPlayCheck() {
@@ -3756,102 +3756,83 @@ function akRoomAutomation() {
         return true;
     };
 
-    // --- "doing rates": one message per room, only when other players are there ---
-    const RATES_MESSAGE = 'doing rates';
-    const greetedRooms = new Set();
-    const currentRoomId = () => { try { return typeof room !== 'undefined' && room ? room.owner : null; } catch (_) { return null; } };
-    const othersInRoom = () => {
-        try {
-            const id = currentRoomId();
-            if (!id || typeof players === 'undefined' || typeof me === 'undefined' || !me) return 0;
-            return players.filter((p) => p && p.room === id && p.id !== me.id).length;
-        } catch (_) { return 0; }
+    // --- Room loading ---
+    // A room counts as fully loaded when the game's loading screen is gone, the Random
+    // button is usable again, and (after a hop) the room shown has changed.
+    const roomMarker = () => {
+        const name = document.querySelector('.room-info-name')?.textContent || '';
+        const score = document.querySelector('.room-info-score')?.getAttribute('aria-label') || '';
+        return name + '|' + score;
     };
-    const sayDoingRates = async (myRun) => {
-        if (!toggles.sayRates) return;
-        const id = currentRoomId();
-        if (!id || greetedRooms.has(id)) return;
-        await sleep(400);                                   // split-second pause after arriving
-        if (!alive(myRun) || currentRoomId() !== id || othersInRoom() < 1) return;
+    let markerBeforeHop = null;
+    const roomReady = () => {
+        const loadingEl = document.querySelector('.mp-loading');
+        const loadingShown = !!loadingEl && !loadingEl.hidden && loadingEl.getClientRects().length > 0;
+        const rnd = document.getElementById('random-room-button');
+        return !loadingShown && !!rnd && !rnd.disabled;
+    };
+    const waitForRoomLoad = async (myRun, maxMs = 20000) => {
+        const start = performance.now();
+        let sawLoading = false;
+        while (alive(myRun) && performance.now() - start < maxMs) {
+            lastBeat = Date.now();
+            if (!roomReady()) sawLoading = true;
+            const changed = markerBeforeHop === null || sawLoading || roomMarker() !== markerBeforeHop;
+            if (roomReady() && changed) break;
+            await sleep(100);
+        }
+        markerBeforeHop = null;
+        await sleep(500);   // let the room finish settling (avatars, canes, mud)
+    };
+
+    // --- "doing rates" (only when at least one other player is in the room) ---
+    const RATES_MESSAGE = 'doing rates';
+    // Other players' avatars: the game draws each one as .mp-remote in the room.
+    const othersInRoom = () => document.querySelectorAll('#furniture-layer .mp-remote').length;
+    const sendDoingRates = () => {
         const form = document.querySelector('.mp-chat-form');
         const input = form && form.querySelector('input');
-        if (!form || !input) return;
-        if (input.getAttribute('aria-label') !== 'Pad message') return;   // in a whisper: don't send
-        if (input.value.trim()) return;                                   // you're typing: leave it alone
+        if (!form || !input) { LOG('chat box not found'); return false; }
+        if ((input.getAttribute('aria-label') || '').toLowerCase().includes('private')) return false; // whispering
+        if (input.value.trim()) return false;                                                       // you're typing
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
         setter.call(input, RATES_MESSAGE);
         input.dispatchEvent(new Event('input', { bubbles: true }));
         if (typeof form.requestSubmit === 'function') form.requestSubmit();
         else form.querySelector('button[type="submit"]')?.click();
-        greetedRooms.add(id);
-        LOG('said "' + RATES_MESSAGE + '" in room', id);
-        await sleep(150);
+        LOG('said "' + RATES_MESSAGE + '"', '(' + othersInRoom() + ' other player(s) in the room)');
+        return true;
     };
 
-    // --- One room cycle ---
+    // --- One room ---
+    // fully load into room > pick up candy canes and mud > pause 3s > send "doing rates"
+    // > pause 1s > rate up > leave
     const doOneCycle = async (myRun) => {
-        await sayDoingRates(myRun);
+        await waitForRoomLoad(myRun);
         if (!alive(myRun)) return;
 
-        // Sweep the pad (candy canes + mud: top corner -> left corner -> across to the right corner), then vote.
-        while (sweepBusy && alive(myRun)) await sleep(40);     // let a sweep already going finish
+        // Pick up candy canes and mud (top corner -> left corner -> across to the right corner).
+        while (sweepBusy && alive(myRun)) await sleep(40);
         if (toggles.candy || toggles.mud) {
             await sweepPad(() => alive(myRun), { candy: toggles.candy, mud: toggles.mud }, 1100);
         }
         if (!alive(myRun)) return;
 
-        // Anything that popped up late, still before the vote.
-        await sleep(260);
-        if (!alive(myRun)) return;
-        if (toggles.candy || toggles.mud) {
-            await sweepPad(() => alive(myRun), { candy: toggles.candy, mud: toggles.mud }, 0, 2000);
-        }
+        await sleep(3000);                                   // pause 3 seconds
         if (!alive(myRun)) return;
 
-        // Upvote last.
-        await upvoteCurrentPad(myRun);
+        if (toggles.sayRates && othersInRoom() > 0) sendDoingRates();
+
+        await sleep(1000);                                   // pause 1 second
+        if (!alive(myRun)) return;
+
+        await upvoteCurrentPad(myRun);                       // rate up
         await sleep(260);
         if (!alive(myRun)) return;
 
+        markerBeforeHop = roomMarker();                      // leave
         hopToRandomRoom();
     };
-
-    // --- Quick clear: click the pad's rating number ---
-    // Separate from Room Automation: one click collects every candy cane, cleans
-    // all the mud and upvotes, in the pad you're in right now. No box, no styling:
-    // the number just becomes clickable.
-    const quickStyle = document.createElement('style');
-    quickStyle.textContent = `
-        .room-info-score { cursor: pointer !important; user-select: none !important; -webkit-user-select: none !important; }
-        .room-info-score:focus, .room-info-score:focus-visible { outline: none !important; }
-    `;
-    (document.head || document.documentElement).appendChild(quickStyle);
-
-    let quickBusy = false;
-    const quickClearPad = async () => {
-        if (quickBusy) return;
-        quickBusy = true;
-        try {
-            // Sweep candy canes + mud (top corner -> left corner -> across to the right corner), then vote.
-            await sweepPad(() => true, { candy: true, mud: true }, 0, 8000);
-            const voteBtn = document.querySelector('button.room-vote-up');
-            if (voteBtn && voteBtn.isConnected && !voteBtn.disabled && !isVoteAlreadyActive(voteBtn)) {
-                voteBtn.click();
-            }
-        } catch (err) {
-            LOG('quick clear error:', err);
-        } finally {
-            quickBusy = false;
-        }
-    };
-
-    document.addEventListener('click', (e) => {
-        if (!e.isTrusted || !(e.target instanceof Element)) return;
-        if (!e.target.closest('.room-info-score')) return;
-        e.preventDefault();
-        e.stopPropagation();
-        quickClearPad();
-    }, true);
 
     // --- Main loop: an error in one cycle can never kill the loop ---
     const runLoop = async (myRun) => {
@@ -3867,16 +3848,7 @@ function akRoomAutomation() {
             }
             if (!alive(myRun)) break;
             lastBeat = Date.now();
-            // Wait before the next cycle, but greet as soon as we land in the new room.
-            {
-                const until = performance.now() + 2350;
-                while (alive(myRun) && performance.now() < until) {
-                    if (toggles.sayRates && currentRoomId() && !greetedRooms.has(currentRoomId()) && othersInRoom() > 0) {
-                        await sayDoingRates(myRun);
-                    }
-                    await sleep(100);
-                }
-            }
+            await sleep(300);   // the next cycle waits for the new room to finish loading
         }
         LOG('loop exited, run', myRun);
     };
