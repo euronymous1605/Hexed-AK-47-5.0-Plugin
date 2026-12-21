@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.12
+// @version      5.13
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '5.12', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '5.13', hubBar: HX_HUBBAR };
 
 // ===== 1. Play Check =====
 function akPlayCheck() {
@@ -3902,6 +3902,75 @@ function akRoomAutomation() {
         markerBeforeHop = roomMarker();                      // leave
         await hopToRandomRoom(myRun);
     };
+
+    // --- Quick clear: click the pad's rating number ---
+    // Separate from Room Automation. One press on the rating number collects every candy
+    // cane and cleans all the mud (top corner -> left corner -> across to the right corner),
+    // then upvotes, in the pad you're in right now only. No box, no styling.
+    const quickStyle = document.createElement('style');
+    quickStyle.textContent = `
+        .room-info-score { cursor: pointer !important; user-select: none !important; -webkit-user-select: none !important;
+                           pointer-events: auto !important; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+        .room-info-score:focus, .room-info-score:focus-visible { outline: none !important; }
+    `;
+    (document.head || document.documentElement).appendChild(quickStyle);
+
+    let quickBusy = false;
+    const quickClearPad = async () => {
+        if (quickBusy) return;
+        quickBusy = true;
+        try {
+            await sweepPad(() => true, { candy: true, mud: true }, 0, 8000);
+            const voteBtn = document.querySelector('button.room-vote-up');
+            if (voteBtn && voteBtn.isConnected && !voteBtn.disabled && !isVoteAlreadyActive(voteBtn)) {
+                voteBtn.click();
+            }
+        } catch (err) {
+            LOG('quick clear error:', err);
+        } finally {
+            quickBusy = false;
+        }
+    };
+
+    // Trigger: press and release on the number. The game's top bar can swallow normal
+    // clicks (Safari), so the release (pointerup) is used, with click as a backup.
+    let scorePressed = false;
+    let lastQuickTrigger = -Infinity;
+    const onScore = (e) => e.isTrusted && e.target instanceof Element && !!e.target.closest('.room-info-score');
+    const triggerQuick = () => {
+        if (performance.now() - lastQuickTrigger < 700) return;   // one press = one run
+        lastQuickTrigger = performance.now();
+        quickClearPad();
+    };
+    document.addEventListener('pointerdown', (e) => { scorePressed = onScore(e); }, true);
+    document.addEventListener('pointerup', (e) => {
+        const ok = scorePressed && onScore(e);
+        scorePressed = false;
+        if (!ok) return;
+        e.preventDefault();
+        e.stopPropagation();
+        triggerQuick();
+    }, true);
+    document.addEventListener('click', (e) => {
+        if (!onScore(e)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        triggerQuick();
+    }, true);
+    document.addEventListener('keydown', (e) => {
+        if (!onScore(e) || (e.key !== 'Enter' && e.key !== ' ')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        triggerQuick();
+    }, true);
+    // Make the number a real (still invisible) button: focusable and announced as one.
+    setInterval(() => {
+        const score = document.querySelector('.room-info-score');
+        if (score && score.getAttribute('role') !== 'button') {
+            score.setAttribute('role', 'button');
+            score.setAttribute('tabindex', '0');
+        }
+    }, 1000);
 
     // --- Main loop: an error in one cycle can never kill the loop ---
     const runLoop = async (myRun) => {
