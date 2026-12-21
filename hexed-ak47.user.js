@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.3
+// @version      5.5
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -257,7 +257,85 @@ const run = (name, part) => { try { part(); } catch (err) { console.error(TAG, n
     return { injectStyle, bar, selected, button, mount, autoStop, popup };
   })();
 
-window.__HEXED_AK47__ = { version: '5.0', hubBar: HX_HUBBAR };
+// Session limits for Auto Golf / Auto Bartender: each Auto run stops by itself after
+// a random 1h45m–2h15m, and takes 2–5 short pauses (~30s) spread through it, with a
+// pop-up while paused so it's clear it isn't broken.
+const HX_SESSION = (gameName) => {
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const fmt = (ms) => { const t = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
+  let plan = null;
+  let banner = null;
+
+  function showBanner(html) {
+    if (!document.getElementById('tm-session-pause-style')) {
+      const css = document.createElement('style');
+      css.id = 'tm-session-pause-style';
+      css.textContent = `
+        #tm-session-pause {
+          position: fixed; top: 24px; left: 50%; z-index: 2147483647;
+          padding: 11px 18px; border-radius: 8px; pointer-events: none;
+          background: #1c2330; border: 1px solid #4b8ff0; color: #e3eeff;
+          font: 700 14px/1.3 -apple-system, BlinkMacSystemFont, sans-serif; text-align: center;
+          box-shadow: 0 10px 24px rgba(0,0,0,.65), 0 0 12px rgba(75,143,240,.45);
+          opacity: 0; transform: translate(-50%, -6px); transition: opacity .25s ease, transform .25s ease;
+        }
+        #tm-session-pause.is-shown { opacity: 1; transform: translate(-50%, 0); }
+        #tm-session-pause small { display: block; font-weight: 600; font-size: 12px; opacity: .8; margin-top: 2px; }`;
+      (document.head || document.documentElement).appendChild(css);
+    }
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'tm-session-pause';
+      banner.setAttribute('role', 'status');
+      document.body.appendChild(banner);
+      const b = banner;
+      requestAnimationFrame(() => b.classList.add('is-shown'));
+    }
+    banner.innerHTML = html;
+  }
+  function hideBanner() {
+    const b = banner;
+    banner = null;
+    if (!b) return;
+    b.classList.remove('is-shown');
+    setTimeout(() => b.remove(), 300);
+  }
+
+  return {
+    start() {
+      const now = Date.now();
+      const total = rand(105, 135) * 60000;                 // 1h45m – 2h15m
+      const count = 2 + Math.floor(Math.random() * 4);      // 2 – 5 pauses
+      const slot = total / (count + 1);
+      const pauses = [];
+      for (let i = 1; i <= count; i++) {
+        pauses.push({ at: now + slot * i + rand(-0.3, 0.3) * slot, len: rand(25, 35) * 1000 });
+      }
+      plan = { endAt: now + total, pauses };
+      console.log(`[Hexed AK-47] Auto-${gameName}: stops after ${Math.round(total / 60000)} min, ${count} pauses.`);
+    },
+    end() { plan = null; hideBanner(); },
+    // Call between actions. Waits out a due pause; returns 'stop' once time is up.
+    async checkpoint(isActive) {
+      if (!plan) return 'go';
+      if (Date.now() >= plan.endAt) return 'stop';
+      const due = plan.pauses.find((p) => !p.done && Date.now() >= p.at);
+      if (!due) return 'go';
+      due.done = true;
+      const until = Date.now() + due.len;
+      while (isActive() && plan && Date.now() < until) {
+        showBanner(`Auto-${gameName} Paused<small>Not broken: short break, starting back up in ${fmt(until - Date.now())}</small>`);
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      hideBanner();
+      if (plan && Date.now() >= plan.endAt) return 'stop';
+      return 'go';
+    },
+    _plan: () => plan   // for testing
+  };
+};
+
+window.__HEXED_AK47__ = { version: '5.5', hubBar: HX_HUBBAR };
 
 // ===== 1. Play Check =====
 function akPlayCheck() {
@@ -896,6 +974,7 @@ function akMiniGolf() {
     const visible = el => Boolean(el?.getClientRects().length);
 
     // Auto / Stop in the Game Window top bar (Mini Golf tab only).
+    const golfSession = HX_SESSION('Golf');
     const hubButtons = HubBar.autoStop('tm-golf', 'Mini Golf', () => startAuto(), () => stopAuto(true));
     const syncHubButtons = () => hubButtons.sync(Boolean(active));
 
@@ -989,6 +1068,13 @@ function akMiniGolf() {
       let missing = 0;
       while (true) {
         guard(run);
+        // Session limit / short pauses (only between putts).
+        if (await golfSession.checkpoint(() => active === run) === 'stop') {
+          if (active === run) stopAuto(false);
+          HubBar.popup('Auto-Golf Stopped · time limit reached');
+          return;
+        }
+        guard(run);
         const phase = panel.querySelector('.golf-result')?.dataset.phase;
         if (['loading', 'rolling', 'reward'].includes(phase)) { await wait(run, 250); continue; }
         if (phase === 'error') throw Error(panel.querySelector('#golf-message')?.textContent || 'Golf paused');
@@ -1055,6 +1141,7 @@ function akMiniGolf() {
       if (!visible(panel)) return;
       const run = { panel };
       active = run;
+      golfSession.start();
       setButtonActive(true);
       syncHubButtons();
       try {
@@ -1062,7 +1149,7 @@ function akMiniGolf() {
       } catch {
         // Handled cleanly in finally.
       } finally {
-        if (active === run) active = null;
+        if (active === run) { active = null; golfSession.end(); }
         setButtonActive(false);
         syncHubButtons();
       }
@@ -1071,6 +1158,7 @@ function akMiniGolf() {
     // Stops right away: the running loop checks `active` before every wait and every putt.
     function stopAuto(emergency) {
       active = null;
+      golfSession.end();
       setButtonActive(false);
       syncHubButtons();
       if (emergency) HubBar.popup('Auto-Golf Stopped');
@@ -2496,10 +2584,18 @@ function akBartender() {
       this.watchOrders();
       this.halted = false;
       this.running = true;
+      bartenderSession.start();
       this.updateButton();
       let failuresInARow = 0;
 
       for (let i = 0; i < count && this.running; i++) {
+        // Session limit / short pauses (only between drinks).
+        if (await bartenderSession.checkpoint(() => this.running && !this.halted) === 'stop') {
+          this.stop();
+          HubBar.popup('Auto-Bartender Stopped · time limit reached');
+          break;
+        }
+        if (!this.running) break;
         try {
           await this.serveOne();
           failuresInARow = 0;
@@ -2516,18 +2612,21 @@ function akBartender() {
         }
       }
       this.running = false;
+      bartenderSession.end();
       this.updateButton();
     },
 
     stop() {
       this.running = false;
       this.halted = true;
+      bartenderSession.end();
       this.key('keyup', ' ', 'Space');   // never leave the pour key held down
       this.updateButton();
     },
   };
 
   // Auto / Stop in the Game Window top bar (Bartender tab only).
+  const bartenderSession = HX_SESSION('Bartender');
   const hubButtons = HubBar.autoStop('tm-bartender', 'Bartender',
     () => bj.start(),
     () => {
@@ -3345,6 +3444,7 @@ function akRoomAutomation() {
     };
 
     const startAutomation = () => {
+        sentHome = false;
         isRunning = true;
         isPopupOpen = true;
         votedInCurrentRoom = false;
@@ -3466,54 +3566,75 @@ function akRoomAutomation() {
         }
     };
 
-    // --- Mud (the game's "dirt spots" on pads) ---
-    // The game locks each spot on its own, so every spot is clicked at once (like candy
-    // canes). Any spot the server refuses ("slow down") is retried after a short wait.
-    const mudSpots = () => [...document.querySelectorAll('#mp-pad-cleaning > button.mp-scuff')]
-        .filter((btn) => btn.isConnected && !btn.disabled && !btn.hasAttribute('aria-busy'));
+    // --- Pad sweep: candy canes and mud ("dirt spots") ---
+    // Picks things up in screen order, like a hand sweeping the pad: top to bottom,
+    // right to left on each row. One at a time, fast: click, wait for the game's
+    // answer, short gap, next. Anything the server refuses ("slow down") is retried.
+    const STEP_GAP_MS = 90;
+    const ROW_PX = 24;   // things this close in height count as the same row
 
-    const clickMudNow = () => {
-        if (!isRunning || !toggles.mud) return [];
+    const mudSpots = () => {
         const layer = document.getElementById('mp-pad-cleaning');
         if (!layer || layer.hidden) return [];
-        const spots = mudSpots();
-        spots.forEach((btn) => {
-            if (btn.dataset.mpMudWatch !== '1') {
-                btn.dataset.mpMudWatch = '1';
-                // Count it the moment the game removes it.
-                const mo = new MutationObserver(() => {
-                    if (!btn.isConnected) { mo.disconnect(); mudCount++; refreshLabels(); }
-                });
-                mo.observe(layer, { childList: true });
-            }
-            btn.click();
-        });
-        return spots;
+        return [...layer.querySelectorAll(':scope > button.mp-scuff')];
+    };
+    const caneButtons = () => [...document.querySelectorAll('button.mp-pad-candy-cane')];
+    const isWaiting = (btn) => btn.disabled || btn.hasAttribute('aria-busy') && btn.getAttribute('aria-busy') !== 'false';
+
+    const sweepTargets = (want) => {
+        const list = [];
+        if (want.candy) caneButtons().forEach((b) => list.push({ btn: b, kind: 'candy' }));
+        if (want.mud) mudSpots().forEach((b) => list.push({ btn: b, kind: 'mud' }));
+        return list
+            .filter((t) => t.btn.isConnected)
+            .map((t) => ({ ...t, r: t.btn.getBoundingClientRect() }))
+            .sort((a, b) => {
+                const dy = (a.r.top + a.r.height / 2) - (b.r.top + b.r.height / 2);
+                if (Math.abs(dy) > ROW_PX) return dy;                       // higher first
+                return (b.r.left + b.r.width / 2) - (a.r.left + a.r.width / 2); // then right first
+            });
     };
 
-    const cleanAllMud = async (myRun, maxMs = 8000) => {
-        const endAt = performance.now() + maxMs;
-        let retryMs = 150;
-        while (alive(myRun) && toggles.mud && performance.now() < endAt) {
-            const clicked = clickMudNow();
-            const left = () => document.querySelectorAll('#mp-pad-cleaning > button.mp-scuff').length;
-            if (!clicked.length) {
-                // Nothing clickable: either all clean, or answers still on the way.
-                if (!left()) return;
-                await sleep(60);
+    // keepGoing(): whether to continue. want: { candy, mud }. minMs: keep watching at
+    // least this long (candy canes can pop in late). maxMs: never longer than this.
+    const sweepPad = async (keepGoing, want, minMs = 0, maxMs = 8000) => {
+        const start = performance.now();
+        const refusedAt = new WeakMap();
+        let backoffMs = 150;
+        while (keepGoing() && performance.now() - start < maxMs) {
+            const now = performance.now();
+            const all = sweepTargets(want);
+            const next = all.find((t) => !isWaiting(t.btn) && !(now - (refusedAt.get(t.btn) || -1e9) < backoffMs));
+            if (!next) {
+                if (!all.length && now - start >= minMs) return;   // pad is clean
+                await sleep(40);                                    // answers on the way / late canes / backoff
                 continue;
             }
+            const { btn, kind } = next;
+            if (kind === 'candy') activateCandyButton(btn); else btn.click();
             lastBeat = Date.now();
-            // Wait for the answers (spots disappear as they're cleaned).
-            const waitUntil = performance.now() + 4000;
-            while (alive(myRun) && performance.now() < waitUntil &&
-                   clicked.some((b) => b.isConnected && (b.disabled || b.hasAttribute('aria-busy')))) {
-                await sleep(40);
+            const waitUntil = performance.now() + 3000;
+            await sleep(20);
+            while (btn.isConnected && isWaiting(btn) && performance.now() < waitUntil) await sleep(25);
+            if (!btn.isConnected) {
+                if (kind === 'candy') countCandy(btn); else { mudCount++; refreshLabels(); }
+                backoffMs = 150;
+            } else {
+                refusedAt.set(btn, performance.now());               // refused: come back to it shortly
+                backoffMs = Math.min(1500, backoffMs * 2);
             }
-            if (!left()) return;
-            await sleep(retryMs);                 // some were refused: short wait, then retry those
-            retryMs = Math.min(1500, retryMs * 2);
+            await sleep(STEP_GAP_MS);
         }
+    };
+
+    // New canes/mud showing up while automation runs: sweep them straight away.
+    let sweepBusy = false;
+    const kickSweep = () => {
+        if (!isRunning || sweepBusy || (!toggles.candy && !toggles.mud)) return;
+        const myRun = runId;
+        sweepBusy = true;
+        sweepPad(() => alive(myRun), { candy: toggles.candy, mud: toggles.mud })
+            .finally(() => { sweepBusy = false; });
     };
 
     // --- Auto-Rate Logic ---
@@ -3579,19 +3700,24 @@ function akRoomAutomation() {
 
     // --- One room cycle ---
     const doOneCycle = async (myRun) => {
-        // Candy canes and mud at the same time.
-        await Promise.all([
-            toggles.candy ? sweepCandyCanesWindow(myRun, 1100, 150) : Promise.resolve(),
-            cleanAllMud(myRun)
-        ]);
+        // Sweep the pad (candy canes + mud, top to bottom, right to left), then vote.
+        while (sweepBusy && alive(myRun)) await sleep(40);     // let a sweep already going finish
+        if (toggles.candy || toggles.mud) {
+            await sweepPad(() => alive(myRun), { candy: toggles.candy, mud: toggles.mud }, 1100);
+        }
         if (!alive(myRun)) return;
 
-        await upvoteCurrentPad(myRun);
+        // Anything that popped up late, still before the vote.
         await sleep(260);
         if (!alive(myRun)) return;
+        if (toggles.candy || toggles.mud) {
+            await sweepPad(() => alive(myRun), { candy: toggles.candy, mud: toggles.mud }, 0, 2000);
+        }
+        if (!alive(myRun)) return;
 
-        collectAllCandyCanes();
-        await sleep(120);
+        // Upvote last.
+        await upvoteCurrentPad(myRun);
+        await sleep(260);
         if (!alive(myRun)) return;
 
         hopToRandomRoom();
@@ -3613,25 +3739,11 @@ function akRoomAutomation() {
         if (quickBusy) return;
         quickBusy = true;
         try {
-            // Upvote right away (the game ignores it on your own pad or if already rated).
+            // Sweep candy canes + mud (top to bottom, right to left), then vote.
+            await sweepPad(() => true, { candy: true, mud: true }, 0, 8000);
             const voteBtn = document.querySelector('button.room-vote-up');
             if (voteBtn && voteBtn.isConnected && !voteBtn.disabled && !isVoteAlreadyActive(voteBtn)) {
                 voteBtn.click();
-            }
-            // Candy canes and mud together; retry anything the server refused.
-            const endAt = performance.now() + 6000;
-            let retryMs = 150;
-            while (performance.now() < endAt) {
-                document.querySelectorAll('button.mp-pad-candy-cane').forEach((btn) => {
-                    if (btn.isConnected && !btn.disabled) btn.click();
-                });
-                const layer = document.getElementById('mp-pad-cleaning');
-                const spots = layer && !layer.hidden ? mudSpots() : [];
-                spots.forEach((btn) => btn.click());
-                await sleep(spots.length ? retryMs : 80);
-                if (spots.length) retryMs = Math.min(1000, retryMs * 2);
-                const left = document.querySelectorAll('button.mp-pad-candy-cane, #mp-pad-cleaning:not([hidden]) > button.mp-scuff').length;
-                if (!left) break;
             }
         } catch (err) {
             LOG('quick clear error:', err);
@@ -3673,6 +3785,30 @@ function akRoomAutomation() {
         runLoop(runId);
     };
 
+    // --- "No more rooms": stop and go back to your own pad ---
+    // The server's wording comes from the game's message bubble; adjust here if needed.
+    const NO_ROOMS_TEXT = /no (more |other |new )?(pads?|rooms?)( left| available| to (visit|rate))?|(rated|visited) (every|all)|nothing (left )?to (visit|rate)|out of (pads|rooms)/i;
+    let sentHome = false;
+    const goHomePad = () => {
+        const home = document.getElementById('home-button');
+        if (home) home.click();
+        else if (typeof window.goHome === 'function') window.goHome();
+    };
+    const checkNoRooms = () => {
+        if (!isRunning || sentHome) return;
+        const msgs = document.querySelectorAll('.mp-toast:not([hidden]), .mp-notification p');
+        for (const m of msgs) {
+            if (NO_ROOMS_TEXT.test(m.textContent || '')) {
+                sentHome = true;
+                LOG('no more rooms:', m.textContent.trim());
+                stopAutomation('No more rooms');
+                goHomePad();
+                return;
+            }
+        }
+    };
+    new MutationObserver(checkNoRooms).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
+
     // --- Watchdog: if the loop goes quiet while it should be running, restart it ---
     setInterval(() => {
         if (!isRunning) return;
@@ -3694,11 +3830,9 @@ function akRoomAutomation() {
             for (const node of mutation.addedNodes) {
                 if (node.nodeType !== Node.ELEMENT_NODE) continue;
                 structuralChange = true;
-                if (isRunning && (node.matches?.('button.mp-pad-candy-cane') || node.querySelector?.('button.mp-pad-candy-cane'))) {
-                    collectAllCandyCanes();
-                }
-                if (isRunning && (node.matches?.('button.mp-scuff') || node.querySelector?.('button.mp-scuff'))) {
-                    clickMudNow();
+                if (isRunning && (node.matches?.('button.mp-pad-candy-cane, button.mp-scuff') ||
+                                  node.querySelector?.('button.mp-pad-candy-cane, button.mp-scuff'))) {
+                    kickSweep();
                 }
             }
 
