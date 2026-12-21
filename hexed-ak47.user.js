@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.11
+// @version      5.12
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '5.11', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '5.12', hubBar: HX_HUBBAR };
 
 // ===== 1. Play Check =====
 function akPlayCheck() {
@@ -3042,6 +3042,7 @@ function akRoomAutomation() {
 
     let isRunning = false;
     let isPopupOpen = false;
+    let panelClosedByUser = false;   // X pressed: stay closed (even after self-heal / reload) until you open it
     let runId = 0;              // each loop owns a run id; a new start kills any old loop
     let lastBeat = 0;           // last time the loop showed signs of life
     let runtimeInterval = null;
@@ -3069,6 +3070,8 @@ function akRoomAutomation() {
         try {
             sessionStorage.setItem(STORE_KEY, JSON.stringify({
                 running: isRunning,
+                savedAt: Date.now(),
+                panelClosedByUser,
                 candy: candyCount,
                 mud: mudCount,
                 upvotes: upvoteCount,
@@ -3508,7 +3511,7 @@ function akRoomAutomation() {
     const startAutomation = () => {
         sentHome = false;
         isRunning = true;
-        isPopupOpen = true;
+        if (!panelClosedByUser) isPopupOpen = true;
         votedInCurrentRoom = false;
         lastStopReason = '';
         startRuntimeClock();
@@ -3523,6 +3526,7 @@ function akRoomAutomation() {
         if (!e.isTrusted) return;
         if (!(e.target instanceof Element)) return;
         if (e.target.closest('#random-room-button')) {
+            panelClosedByUser = false;
             isPopupOpen = true;
             refreshLabels();
             ensurePanelIntegrity(true);
@@ -3884,7 +3888,7 @@ function akRoomAutomation() {
             lastRoomNote = why ? `Last room: ${who} → NOT sent: ${why}` : `Last room: ${who} → said "${RATES_MESSAGE}"`;
             LOG(lastRoomNote);
             refreshLabels();
-            await sleep(why ? 0 : 700);                      // pause 1 second (300ms already spent checking)
+            await sleep(why ? 0 : 1700);                     // pause 2 seconds (300ms already spent checking)
             if (!alive(myRun)) return;
         } else {
             lastRoomNote = others > 0 ? `Last room: ${who} (Say "doing rates" is off)` : 'Last room: empty';
@@ -4049,14 +4053,49 @@ function akRoomAutomation() {
     ['pointerdown', 'mousedown', 'touchstart', 'pointerup', 'mouseup', 'touchend', 'click', 'dblclick']
         .forEach((t) => popup.addEventListener(t, (e) => e.stopPropagation()));
 
+    // Small "Room Automation running" tag, shown while it runs with the panel closed.
+    // Click it to bring the panel (and STOP) back.
+    const runningTag = document.createElement('button');
+    runningTag.type = 'button';
+    runningTag.dataset.tmHubControl = '1';
+    runningTag.textContent = '● Room Automation running';
+    runningTag.title = 'Show the Room Automation panel';
+    Object.assign(runningTag.style, {
+        position: 'fixed', top: '4px', right: '4px', zIndex: '2147483647', display: 'none',
+        background: '#121218', color: '#d8b4fe', border: '1px solid #8a2be2', borderRadius: '6px',
+        padding: '4px 8px', fontFamily: 'monospace', fontSize: '11px', fontWeight: 'bold',
+        cursor: 'pointer', boxShadow: '0 3px 10px rgba(0,0,0,.6)'
+    });
+    ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach((t) => runningTag.addEventListener(t, (e) => e.stopPropagation()));
+    runningTag.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.isTrusted) return;
+        panelClosedByUser = false;
+        isPopupOpen = true;
+        refreshLabels();
+        ensurePanelIntegrity(true);
+        saveState();
+        syncRunningTag();
+    });
+    document.body.appendChild(runningTag);
+    function syncRunningTag() {
+        if (!runningTag.isConnected) document.body.appendChild(runningTag);
+        runningTag.style.display = isRunning && !isPopupOpen ? 'block' : 'none';
+    }
+    setInterval(syncRunningTag, 500);
+
     // X only closes the panel. It never starts or stops anything.
     const closePanel = (e) => {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
         isPopupOpen = false;
+        panelClosedByUser = true;
         popup.style.display = 'none';
         closeBtn.blur();
+        saveState();
+        syncRunningTag();
     };
     closeBtn.addEventListener('click', closePanel);
     closeBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); });
@@ -4080,7 +4119,15 @@ function akRoomAutomation() {
         upvoteCount = saved.upvotes || 0;
         elapsedMs = saved.elapsed || 0;
         refreshLabels();
-        if (saved.running) {
+        panelClosedByUser = !!saved.panelClosedByUser;
+        const recent = saved.savedAt && Date.now() - saved.savedAt < 60000;
+        if (saved.running && !recent) {
+            LOG('was running earlier, but not within the last minute: not resuming');
+            lastStopReason = 'page reloaded';
+            saveState();
+            refreshLabels();
+        }
+        if (saved.running && recent) {
             LOG('page reloaded while running; resuming');
             (async () => {
                 // wait for the game UI to come back (up to ~30s)
