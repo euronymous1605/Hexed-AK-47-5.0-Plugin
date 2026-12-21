@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.1
+// @version      5.2
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -2950,6 +2950,13 @@ function akRoomAutomation() {
     let lastTickTime = 0;
     let candyCount = 0;
     let mudCount = 0;
+    // C / U / M switches: Candy canes, Upvotes, Mud. All on by default; remembered.
+    const TOGGLE_KEY = 'hexedRoomAutomationToggles';
+    const toggles = (() => {
+        const t = { candy: true, upvote: true, mud: true };
+        try { Object.assign(t, JSON.parse(localStorage.getItem(TOGGLE_KEY) || '{}')); } catch (_) {}
+        return t;
+    })();
     let upvoteCount = 0;
     let votedInCurrentRoom = false;
     let lastRoomNameEl = null;
@@ -3125,9 +3132,48 @@ function akRoomAutomation() {
     statusEl.style.color = '#fbbf24';
     statusEl.style.whiteSpace = 'nowrap';
 
+    // C U M switch buttons
+    const toggleRow = document.createElement('div');
+    Object.assign(toggleRow.style, { display: 'flex', gap: '6px' });
+    const toggleDefs = [
+        ['candy', 'C', 'Candy canes'],
+        ['upvote', 'U', 'Upvotes'],
+        ['mud', 'M', 'Mud']
+    ];
+    const toggleBtns = toggleDefs.map(([key, letter, name]) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = letter;
+        b.dataset.tmHubControl = '1';
+        Object.assign(b.style, {
+            flex: '1', height: '26px', borderRadius: '4px', cursor: 'pointer',
+            fontFamily: 'monospace', fontWeight: 'bold', fontSize: '13px', outline: 'none',
+            transition: 'background-color .2s ease, color .2s ease, border-color .2s ease, opacity .2s ease'
+        });
+        const paint = () => {
+            const on = toggles[key];
+            b.style.background = on ? '#6d28d9' : '#1f1f29';
+            b.style.border = `1px solid ${on ? '#a78bfa' : '#3f3f4f'}`;
+            b.style.color = on ? '#f5f3ff' : '#6b6b80';
+            b.setAttribute('aria-pressed', String(on));
+            b.title = `${name}: ${on ? 'ON' : 'OFF'} (click to turn ${on ? 'off' : 'on'})`;
+        };
+        paint();
+        b.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!e.isTrusted) return;
+            toggles[key] = !toggles[key];
+            try { localStorage.setItem(TOGGLE_KEY, JSON.stringify(toggles)); } catch (_) {}
+            paint();
+        });
+        toggleRow.append(b);
+        return b;
+    });
+
     headerRow.append(titleEl, closeBtn);
     actionRow.append(startStopBtn, statsEl);
-    popup.append(headerRow, actionRow, runtimeEl, statusEl);
+    popup.append(headerRow, actionRow, toggleRow, runtimeEl, statusEl);
     document.body.appendChild(popup);
 
     const getRoomNameAnchor = () => {
@@ -3223,6 +3269,7 @@ function akRoomAutomation() {
         if (!headerRow.contains(closeBtn)) headerRow.append(closeBtn);
         if (!actionRow.contains(startStopBtn)) actionRow.prepend(startStopBtn);
         if (!actionRow.contains(statsEl)) actionRow.append(statsEl);
+        if (!popup.contains(toggleRow)) actionRow.after(toggleRow);
         if (!popup.contains(runtimeEl)) popup.append(runtimeEl);
         if (!popup.contains(statusEl)) popup.append(statusEl);
 
@@ -3250,7 +3297,7 @@ function akRoomAutomation() {
         startStopBtn.style.setProperty('visibility', 'visible', 'important');
         startStopBtn.style.setProperty('opacity', '1', 'important');
         startStopBtn.style.setProperty('pointer-events', 'auto', 'important');
-        statsEl.textContent = `C:${candyCount} | M:${mudCount} | U:${upvoteCount}`;
+        statsEl.textContent = `C:${candyCount} | U:${upvoteCount} | M:${mudCount}`;
         runtimeEl.textContent = `Runtime: ${formatRuntime(getCurrentRuntimeMs())}`;
 
         const bits = [];
@@ -3366,7 +3413,7 @@ function akRoomAutomation() {
     };
 
     const collectAllCandyCanes = () => {
-        if (!isRunning) return 0;
+        if (!isRunning || !toggles.candy) return 0;
         const buttons = document.querySelectorAll('button.mp-pad-candy-cane');
         let triggered = 0;
 
@@ -3414,36 +3461,52 @@ function akRoomAutomation() {
     };
 
     // --- Mud (the game's "dirt spots" on pads) ---
-    // Each spot is its own request to the server, and the server says "slow down"
-    // if they come too fast, so spots are cleaned one at a time with a short gap.
-    let mudGapMs = 350;
+    // The game locks each spot on its own, so every spot is clicked at once (like candy
+    // canes). Any spot the server refuses ("slow down") is retried after a short wait.
     const mudSpots = () => [...document.querySelectorAll('#mp-pad-cleaning > button.mp-scuff')]
         .filter((btn) => btn.isConnected && !btn.disabled && !btn.hasAttribute('aria-busy'));
 
-    const cleanAllMud = async (myRun, maxMs = 12000) => {
-        const endAt = performance.now() + maxMs;
-        while (alive(myRun) && performance.now() < endAt) {
-            const layer = document.getElementById('mp-pad-cleaning');
-            if (!layer || layer.hidden) return;
-            const btn = mudSpots()[0];
-            if (!btn) return;
-
+    const clickMudNow = () => {
+        if (!isRunning || !toggles.mud) return [];
+        const layer = document.getElementById('mp-pad-cleaning');
+        if (!layer || layer.hidden) return [];
+        const spots = mudSpots();
+        spots.forEach((btn) => {
+            if (btn.dataset.mpMudWatch !== '1') {
+                btn.dataset.mpMudWatch = '1';
+                // Count it the moment the game removes it.
+                const mo = new MutationObserver(() => {
+                    if (!btn.isConnected) { mo.disconnect(); mudCount++; refreshLabels(); }
+                });
+                mo.observe(layer, { childList: true });
+            }
             btn.click();
-            lastBeat = Date.now();
+        });
+        return spots;
+    };
 
-            // Wait for the game to answer: the spot is removed when it's cleaned.
+    const cleanAllMud = async (myRun, maxMs = 8000) => {
+        const endAt = performance.now() + maxMs;
+        let retryMs = 150;
+        while (alive(myRun) && toggles.mud && performance.now() < endAt) {
+            const clicked = clickMudNow();
+            const left = () => document.querySelectorAll('#mp-pad-cleaning > button.mp-scuff').length;
+            if (!clicked.length) {
+                // Nothing clickable: either all clean, or answers still on the way.
+                if (!left()) return;
+                await sleep(60);
+                continue;
+            }
+            lastBeat = Date.now();
+            // Wait for the answers (spots disappear as they're cleaned).
             const waitUntil = performance.now() + 4000;
-            while (alive(myRun) && btn.isConnected && performance.now() < waitUntil) {
-                await sleep(100);
+            while (alive(myRun) && performance.now() < waitUntil &&
+                   clicked.some((b) => b.isConnected && (b.disabled || b.hasAttribute('aria-busy')))) {
+                await sleep(40);
             }
-            if (!btn.isConnected) {
-                mudCount++;
-                refreshLabels();
-                mudGapMs = Math.max(350, mudGapMs - 50);   // going fine: ease back to normal speed
-            } else {
-                mudGapMs = Math.min(2500, mudGapMs * 2);    // not cleaned (probably "slow down"): back off
-            }
-            await sleep(mudGapMs);
+            if (!left()) return;
+            await sleep(retryMs);                 // some were refused: short wait, then retry those
+            retryMs = Math.min(1500, retryMs * 2);
         }
     };
 
@@ -3473,7 +3536,7 @@ function akRoomAutomation() {
     };
 
     const upvoteCurrentPad = async (myRun) => {
-        if (votedInCurrentRoom) return false;
+        if (votedInCurrentRoom || !toggles.upvote) return false;
 
         const voteBtn = document.querySelector(
             'button.room-vote-up[data-mp-rate="up"], button.room-vote-up, [data-mp-rate="up"]'
@@ -3510,10 +3573,11 @@ function akRoomAutomation() {
 
     // --- One room cycle ---
     const doOneCycle = async (myRun) => {
-        await sweepCandyCanesWindow(myRun, 1100, 150);
-        if (!alive(myRun)) return;
-
-        await cleanAllMud(myRun);
+        // Candy canes and mud at the same time.
+        await Promise.all([
+            toggles.candy ? sweepCandyCanesWindow(myRun, 1100, 150) : Promise.resolve(),
+            cleanAllMud(myRun)
+        ]);
         if (!alive(myRun)) return;
 
         await upvoteCurrentPad(myRun);
@@ -3575,6 +3639,9 @@ function akRoomAutomation() {
                 structuralChange = true;
                 if (isRunning && (node.matches?.('button.mp-pad-candy-cane') || node.querySelector?.('button.mp-pad-candy-cane'))) {
                     collectAllCandyCanes();
+                }
+                if (isRunning && (node.matches?.('button.mp-scuff') || node.querySelector?.('button.mp-scuff'))) {
+                    clickMudNow();
                 }
             }
 
