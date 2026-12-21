@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.9
+// @version      5.11
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '5.9', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '5.11', hubBar: HX_HUBBAR };
 
 // ===== 1. Play Check =====
 function akPlayCheck() {
@@ -3060,6 +3060,7 @@ function akRoomAutomation() {
     let votedInCurrentRoom = false;
     let lastRoomNameEl = null;
     let lastStopReason = '';
+    let lastRoomNote = '';   // what happened in the last room (players seen, chat sent or why not)
     let errorCount = 0;
     let restartCount = 0;
 
@@ -3166,6 +3167,7 @@ function akRoomAutomation() {
     closeBtn.type = 'button';
     closeBtn.setAttribute('aria-label', 'Close control panel');
     closeBtn.textContent = '×';
+    closeBtn.title = 'Close (does not start or stop anything)';
     Object.assign(closeBtn.style, {
         background: 'transparent',
         color: '#e6e6fa',
@@ -3178,6 +3180,13 @@ function akRoomAutomation() {
         padding: '0 4px',
         flexShrink: '0'
     });
+
+    // Fixed size, so the game's own button styles can't stretch the X over anything.
+    [['width', '22px'], ['height', '22px'], ['min-width', '22px'], ['min-height', '22px'],
+     ['max-width', '22px'], ['max-height', '22px'], ['padding', '0'], ['margin', '0'],
+     ['display', 'inline-flex'], ['align-items', 'center'], ['justify-content', 'center'],
+     ['line-height', '1'], ['flex', '0 0 22px'], ['position', 'relative'], ['box-sizing', 'border-box']
+    ].forEach(([k, v]) => closeBtn.style.setProperty(k, v, 'important'));
 
     const actionRow = document.createElement('div');
     Object.assign(actionRow.style, {
@@ -3229,7 +3238,8 @@ function akRoomAutomation() {
     const statusEl = document.createElement('div');
     statusEl.style.fontSize = '10px';
     statusEl.style.color = '#fbbf24';
-    statusEl.style.whiteSpace = 'nowrap';
+    statusEl.style.whiteSpace = 'normal';
+    statusEl.style.maxWidth = '240px';
 
     // C U M switch buttons
     const toggleRow = document.createElement('div');
@@ -3347,7 +3357,7 @@ function akRoomAutomation() {
         return null;
     };
 
-    const POS_KEY = 'hexedRoomAutomationPos';
+    const POS_KEY = 'hexedRoomAutomationPos2';   // new key: old dragged positions no longer override the new default
     let userPos = (() => {
         try {
             const p = JSON.parse(localStorage.getItem(POS_KEY) || 'null');
@@ -3368,8 +3378,23 @@ function akRoomAutomation() {
         popup.style.top = `${p.top}px`;
     };
 
+    // Default spot: top-right corner. Its top is level with the top of the HUD cards, and
+    // the gap on the right equals the gap above the cards.
+    const placePanelTopRight = () => {
+        const cards = [...document.querySelectorAll('#top-hud .hud-card, .hud-card')]
+            .map((c) => c.getBoundingClientRect())
+            .filter((r) => r.width > 0 && r.height > 0);
+        const gap = Math.max(0, Math.round(cards.length ? Math.min(...cards.map((r) => r.top)) : 12));
+        const w = popup.offsetWidth || 225;
+        popup.style.top = `${gap}px`;
+        popup.style.left = `${Math.max(0, Math.round(window.innerWidth - w - gap))}px`;
+        popup.dataset.mpPlaced = 'true';
+    };
+
     const placePanelUnderRoomName = (force = false) => {
         if (userPos) { applyUserPos(); return; } // the user put it somewhere: keep it there
+        placePanelTopRight();
+        return;
         const anchor = getRoomNameAnchor();
         if (!anchor) {
             if (force) {
@@ -3442,6 +3467,7 @@ function akRoomAutomation() {
         runtimeEl.textContent = `Runtime: ${formatRuntime(getCurrentRuntimeMs())}`;
 
         const bits = [];
+        if (lastRoomNote) bits.push(lastRoomNote);
         if (!isRunning && lastStopReason) bits.push(`Stopped: ${lastStopReason}`);
         if (restartCount) bits.push(`Self-heals: ${restartCount}`);
         if (errorCount) bits.push(`Errors: ${errorCount}`);
@@ -3747,13 +3773,28 @@ function akRoomAutomation() {
         return true;
     };
 
-    const hopToRandomRoom = () => {
-        const randomBtn = document.getElementById('random-room-button');
-        if (!randomBtn || randomBtn.disabled) return false; // just try again next cycle
-
-        votedInCurrentRoom = false;
-        randomBtn.click();
-        return true;
+    // Leave: right after a vote the game greys out Random until the vote is saved, so
+    // wait for it to be usable, click it, and check the move really started (retry if not).
+    const hopToRandomRoom = async (myRun) => {
+        for (let attempt = 0; attempt < 3 && alive(myRun); attempt++) {
+            let btn = null;
+            const until = performance.now() + 6000;
+            while (alive(myRun) && performance.now() < until) {
+                btn = document.getElementById('random-room-button');
+                if (btn && !btn.disabled) break;
+                await sleep(80);
+            }
+            if (!alive(myRun) || !btn || btn.disabled) continue;
+            votedInCurrentRoom = false;
+            btn.click();
+            const check = performance.now() + 2500;
+            while (alive(myRun) && performance.now() < check) {
+                if (!roomReady() || roomMarker() !== markerBeforeHop) return true;   // on the way
+                await sleep(80);
+            }
+            LOG('Random did not move us, trying again');
+        }
+        return false;
     };
 
     // --- Room loading ---
@@ -3771,7 +3812,7 @@ function akRoomAutomation() {
         const rnd = document.getElementById('random-room-button');
         return !loadingShown && !!rnd && !rnd.disabled;
     };
-    const waitForRoomLoad = async (myRun, maxMs = 20000) => {
+    const waitForRoomLoad = async (myRun, maxMs = 12000) => {
         const start = performance.now();
         let sawLoading = false;
         while (alive(myRun) && performance.now() - start < maxMs) {
@@ -3788,20 +3829,35 @@ function akRoomAutomation() {
     // --- "doing rates" (only when at least one other player is in the room) ---
     const RATES_MESSAGE = 'doing rates';
     // Other players' avatars: the game draws each one as .mp-remote in the room.
-    const othersInRoom = () => document.querySelectorAll('#furniture-layer .mp-remote').length;
-    const sendDoingRates = () => {
+    const othersInRoom = () => {
+        const layer = document.getElementById('furniture-layer');
+        const found = new Set((layer || document).querySelectorAll('.mp-remote'));
+        return found.size;
+    };
+    // Returns '' when sent, or the reason it wasn't.
+    const sendDoingRates = async () => {
         const form = document.querySelector('.mp-chat-form');
         const input = form && form.querySelector('input');
-        if (!form || !input) { LOG('chat box not found'); return false; }
-        if ((input.getAttribute('aria-label') || '').toLowerCase().includes('private')) return false; // whispering
-        if (input.value.trim()) return false;                                                       // you're typing
+        if (!form || !input) return 'chat box not found';
+        if ((input.getAttribute('aria-label') || '').toLowerCase().includes('private')) return 'you are in a whisper';
+        if (input.value.trim()) return 'you have text in the chat box';
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
         setter.call(input, RATES_MESSAGE);
         input.dispatchEvent(new Event('input', { bubbles: true }));
         if (typeof form.requestSubmit === 'function') form.requestSubmit();
         else form.querySelector('button[type="submit"]')?.click();
-        LOG('said "' + RATES_MESSAGE + '"', '(' + othersInRoom() + ' other player(s) in the room)');
-        return true;
+        await sleep(300);
+        // The game empties the box once it has sent the message. Still there? Press Send.
+        if (input.value === RATES_MESSAGE) {
+            form.querySelector('button[type="submit"], button')?.click();
+            await sleep(300);
+        }
+        if (input.value === RATES_MESSAGE) {
+            setter.call(input, '');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            return 'the game did not take the message (not connected?)';
+        }
+        return '';
     };
 
     // --- One room ---
@@ -3818,20 +3874,29 @@ function akRoomAutomation() {
         }
         if (!alive(myRun)) return;
 
-        await sleep(3000);                                   // pause 3 seconds
-        if (!alive(myRun)) return;
-
-        if (toggles.sayRates && othersInRoom() > 0) sendDoingRates();
-
-        await sleep(1000);                                   // pause 1 second
-        if (!alive(myRun)) return;
+        // Someone here: pause 3s > send "doing rates" > pause 1s. Empty room: no pauses.
+        const others = othersInRoom();
+        const who = others === 1 ? '1 player' : `${others} players`;
+        if (others > 0 && toggles.sayRates) {
+            await sleep(3000);                               // pause 3 seconds
+            if (!alive(myRun)) return;
+            const why = await sendDoingRates();
+            lastRoomNote = why ? `Last room: ${who} → NOT sent: ${why}` : `Last room: ${who} → said "${RATES_MESSAGE}"`;
+            LOG(lastRoomNote);
+            refreshLabels();
+            await sleep(why ? 0 : 700);                      // pause 1 second (300ms already spent checking)
+            if (!alive(myRun)) return;
+        } else {
+            lastRoomNote = others > 0 ? `Last room: ${who} (Say "doing rates" is off)` : 'Last room: empty';
+            refreshLabels();
+        }
 
         await upvoteCurrentPad(myRun);                       // rate up
         await sleep(260);
         if (!alive(myRun)) return;
 
         markerBeforeHop = roomMarker();                      // leave
-        hopToRandomRoom();
+        await hopToRandomRoom(myRun);
     };
 
     // --- Main loop: an error in one cycle can never kill the loop ---
@@ -3927,10 +3992,18 @@ function akRoomAutomation() {
     });
 
     // --- Popup & Hotkey Controls ---
+    // START/STOP only reacts to a press that both began and ended on it.
+    let startPressed = false;
+    startStopBtn.addEventListener('pointerdown', () => { startPressed = true; });
+    window.addEventListener('pointerup', (e) => { if (e.target !== startStopBtn) startPressed = false; }, true);
     startStopBtn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
         if (!e.isTrusted) return; // only a real click can toggle it
+        if (e.target !== startStopBtn) return;
+        const pressedHere = startPressed || e.detail === 0;   // detail 0 = keyboard (Enter/Space)
+        startPressed = false;
+        if (!pressedHere) return;
         if (isRunning) {
             stopAutomation('STOP button');
         } else {
@@ -3973,14 +4046,20 @@ function akRoomAutomation() {
         placePanelUnderRoomName(true);
     });
     // Clicks on the panel never reach the room behind it.
-    ['pointerdown', 'mousedown', 'touchstart'].forEach((t) => popup.addEventListener(t, (e) => e.stopPropagation()));
+    ['pointerdown', 'mousedown', 'touchstart', 'pointerup', 'mouseup', 'touchend', 'click', 'dblclick']
+        .forEach((t) => popup.addEventListener(t, (e) => e.stopPropagation()));
 
-    closeBtn.addEventListener('click', (e) => {
+    // X only closes the panel. It never starts or stops anything.
+    const closePanel = (e) => {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         isPopupOpen = false;
         popup.style.display = 'none';
-    });
+        closeBtn.blur();
+    };
+    closeBtn.addEventListener('click', closePanel);
+    closeBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); });
 
     // Plain Esc no longer stops it (the game uses Esc to close its own popups).
     // Use Shift+Esc to stop from the keyboard.
