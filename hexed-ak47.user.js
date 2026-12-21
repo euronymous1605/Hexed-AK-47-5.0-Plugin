@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.5
+// @version      5.6
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '5.5', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '5.6', hubBar: HX_HUBBAR };
 
 // ===== 1. Play Check =====
 function akPlayCheck() {
@@ -3567,8 +3567,8 @@ function akRoomAutomation() {
     };
 
     // --- Pad sweep: candy canes and mud ("dirt spots") ---
-    // Picks things up in screen order, like a hand sweeping the pad: top to bottom,
-    // right to left on each row. One at a time, fast: click, wait for the game's
+    // Picks things up in screen order, coming down from the Random button: the ones
+    // highest up first, and on each row the one nearest the Random button first. One at a time, fast: click, wait for the game's
     // answer, short gap, next. Anything the server refuses ("slow down") is retried.
     const STEP_GAP_MS = 90;
     const ROW_PX = 24;   // things this close in height count as the same row
@@ -3591,7 +3591,10 @@ function akRoomAutomation() {
             .sort((a, b) => {
                 const dy = (a.r.top + a.r.height / 2) - (b.r.top + b.r.height / 2);
                 if (Math.abs(dy) > ROW_PX) return dy;                       // higher first
-                return (b.r.left + b.r.width / 2) - (a.r.left + a.r.width / 2); // then right first
+                // same row: nearest to the Random button first
+                const rb = document.getElementById('random-room-button')?.getBoundingClientRect();
+                const startX = rb ? rb.left + rb.width / 2 : window.innerWidth;
+                return Math.abs(a.r.left + a.r.width / 2 - startX) - Math.abs(b.r.left + b.r.width / 2 - startX);
             });
     };
 
@@ -3700,7 +3703,7 @@ function akRoomAutomation() {
 
     // --- One room cycle ---
     const doOneCycle = async (myRun) => {
-        // Sweep the pad (candy canes + mud, top to bottom, right to left), then vote.
+        // Sweep the pad (candy canes + mud, from the top down, starting near the Random button), then vote.
         while (sweepBusy && alive(myRun)) await sleep(40);     // let a sweep already going finish
         if (toggles.candy || toggles.mud) {
             await sweepPad(() => alive(myRun), { candy: toggles.candy, mud: toggles.mud }, 1100);
@@ -3739,7 +3742,7 @@ function akRoomAutomation() {
         if (quickBusy) return;
         quickBusy = true;
         try {
-            // Sweep candy canes + mud (top to bottom, right to left), then vote.
+            // Sweep candy canes + mud (from the top down, starting near the Random button), then vote.
             await sweepPad(() => true, { candy: true, mud: true }, 0, 8000);
             const voteBtn = document.querySelector('button.room-vote-up');
             if (voteBtn && voteBtn.isConnected && !voteBtn.disabled && !isVoteAlreadyActive(voteBtn)) {
