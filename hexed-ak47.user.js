@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.2
+// @version      5.3
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -3150,6 +3150,12 @@ function akRoomAutomation() {
             fontFamily: 'monospace', fontWeight: 'bold', fontSize: '13px', outline: 'none',
             transition: 'background-color .2s ease, color .2s ease, border-color .2s ease, opacity .2s ease'
         });
+        // Center the letter exactly, whatever the game's own button styles say.
+        [['display', 'flex'], ['align-items', 'center'], ['justify-content', 'center'],
+         ['padding', '0'], ['margin', '0'], ['min-width', '0'], ['min-height', '0'],
+         ['line-height', '1'], ['text-align', 'center'], ['text-indent', '0'],
+         ['letter-spacing', '0'], ['box-sizing', 'border-box'], ['vertical-align', 'middle']
+        ].forEach(([k, v]) => b.style.setProperty(k, v, 'important'));
         const paint = () => {
             const on = toggles[key];
             b.style.background = on ? '#6d28d9' : '#1f1f29';
@@ -3590,6 +3596,57 @@ function akRoomAutomation() {
 
         hopToRandomRoom();
     };
+
+    // --- Quick clear: click the pad's rating number ---
+    // Separate from Room Automation: one click collects every candy cane, cleans
+    // all the mud and upvotes, in the pad you're in right now. No box, no styling:
+    // the number just becomes clickable.
+    const quickStyle = document.createElement('style');
+    quickStyle.textContent = `
+        .room-info-score { cursor: pointer !important; user-select: none !important; -webkit-user-select: none !important; }
+        .room-info-score:focus, .room-info-score:focus-visible { outline: none !important; }
+    `;
+    (document.head || document.documentElement).appendChild(quickStyle);
+
+    let quickBusy = false;
+    const quickClearPad = async () => {
+        if (quickBusy) return;
+        quickBusy = true;
+        try {
+            // Upvote right away (the game ignores it on your own pad or if already rated).
+            const voteBtn = document.querySelector('button.room-vote-up');
+            if (voteBtn && voteBtn.isConnected && !voteBtn.disabled && !isVoteAlreadyActive(voteBtn)) {
+                voteBtn.click();
+            }
+            // Candy canes and mud together; retry anything the server refused.
+            const endAt = performance.now() + 6000;
+            let retryMs = 150;
+            while (performance.now() < endAt) {
+                document.querySelectorAll('button.mp-pad-candy-cane').forEach((btn) => {
+                    if (btn.isConnected && !btn.disabled) btn.click();
+                });
+                const layer = document.getElementById('mp-pad-cleaning');
+                const spots = layer && !layer.hidden ? mudSpots() : [];
+                spots.forEach((btn) => btn.click());
+                await sleep(spots.length ? retryMs : 80);
+                if (spots.length) retryMs = Math.min(1000, retryMs * 2);
+                const left = document.querySelectorAll('button.mp-pad-candy-cane, #mp-pad-cleaning:not([hidden]) > button.mp-scuff').length;
+                if (!left) break;
+            }
+        } catch (err) {
+            LOG('quick clear error:', err);
+        } finally {
+            quickBusy = false;
+        }
+    };
+
+    document.addEventListener('click', (e) => {
+        if (!e.isTrusted || !(e.target instanceof Element)) return;
+        if (!e.target.closest('.room-info-score')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        quickClearPad();
+    }, true);
 
     // --- Main loop: an error in one cycle can never kill the loop ---
     const runLoop = async (myRun) => {
