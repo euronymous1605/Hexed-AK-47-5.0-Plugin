@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hexed AK-47 Plugin 5.0
 // @namespace    https://miplanetgame.com/proxylab
-// @version      5.14
+// @version      5.15
 // @description  Plug-in for Hexed 4.0 by PrøxyLAB. Play Check, Mini Golf, Farkle overlays, Bartender, Bingo and Room Automation (candy canes, mud, upvotes) in one script, with each game's buttons in the Hexed Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -1329,8 +1329,10 @@ function akFarkle() {
       transform: none !important;
     }
 
-    /* Miniature physical dice inside the pyramid cells. */
-    .fk-pyramid .${BADGE_CLASS}.${PYRAMID_CLASS} {
+    /* Miniature physical dice inside the pyramid cells. (Written to outrank
+       the number-badge rule above: with lower priority they took its thick
+       border, round corners and flex layout and showed as a round blob.) */
+    .fk-pyramid ${ALL_DICE_SELECTOR} .${BADGE_CLASS}.${PYRAMID_CLASS} {
       inset: 0 !important;
 
       display: grid !important;
@@ -1358,10 +1360,11 @@ function akFarkle() {
       transform: none !important;
     }
 
-    .fk-pyramid .${BADGE_CLASS}.${PYRAMID_CLASS} span {
+    .fk-pyramid ${ALL_DICE_SELECTOR} .${BADGE_CLASS}.${PYRAMID_CLASS} span {
       display: block !important;
-      width: 58% !important;
-      height: 58% !important;
+      width: 62% !important;
+      height: auto !important;
+      aspect-ratio: 1 !important;
       min-width: 0 !important;
       min-height: 0 !important;
       border-radius: 50% !important;
@@ -1369,7 +1372,7 @@ function akFarkle() {
       box-shadow: none !important;
     }
 
-    .fk-pyramid .${BADGE_CLASS}.${PYRAMID_CLASS} span.miplanet-pip {
+    .fk-pyramid ${ALL_DICE_SELECTOR} .${BADGE_CLASS}.${PYRAMID_CLASS} span.miplanet-pip {
       background: #252525 !important;
       box-shadow:
         inset 0 0 0 1px rgba(0, 0, 0, .18) !important;
