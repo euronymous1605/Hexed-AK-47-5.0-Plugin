@@ -2,7 +2,7 @@
 // @name         AK-47 Plugin
 // @namespace    https://miplanetgame.com/proxylab
 // @version      6.4
-// @description  Plug-in by PrøxyLAB. Farkle overlays, Bingo and the Room Copier in one script, with each game's buttons in the Game Hub bar.
+// @description  Plug-in Euronymous1605. Farkle overlays, Bingo and the Room Copier in one script, with each game's buttons in the Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
 // @match        *://*.miplanetgame.com/*
