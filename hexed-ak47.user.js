@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AK-47 Plugin
 // @namespace    https://miplanetgame.com/proxylab
-// @version      6.3
-// @description  Plug-in by PrøxyLAB. Farkle overlays and Bingo in one script, with each game's buttons in the Game Hub bar.
+// @version      6.4
+// @description  Plug-in by PrøxyLAB. Farkle overlays, Bingo and the Room Copier in one script, with each game's buttons in the Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
 // @match        *://*.miplanetgame.com/*
@@ -257,7 +257,7 @@ const run = (name, part) => { try { part(); } catch (err) { console.error(TAG, n
     return { injectStyle, bar, selected, button, mount, autoStop, popup };
   })();
 
-window.__HEXED_AK47__ = { version: '6.3', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '6.4', hubBar: HX_HUBBAR };
 
 // ===== 1. Farkle Numerical Overlays =====
 function akFarkle() {
@@ -1570,9 +1570,457 @@ function akBingo() {
 })();
 }
 
+// ===== 3. Room Copier (copy a whole room in Edit mode, paste it into another room) =====
+function akRoomCopier() {
+/* MiPlanet Room Copier — runs inside the game page.
+ * Copy:  reads the room you are looking at (each item's type, x, y, rotation,
+ *        depth and stacking, plus floor, walls and colours) and keeps it in
+ *        this browser until you copy another room.
+ * Paste: in Edit mode, builds the copied items in the editor at the same
+ *        spots, skipping items you don't have free in your inventory.
+ *        Nothing is saved until you press the game's Save; Cancel undoes it.
+ * Uses only the game's public functions (the main game code is private).
+ */
+(() => {
+  if (window.__mpRoomCopier) return;
+  window.__mpRoomCopier = true;
+
+  const KEY = 'mpRoomCopier.v1';
+  const BASE_KEYS = new Set(['coordinates', 'spawn', 'floor', 'walls', 'items']);
+  const loadCopy = () => { try { return JSON.parse(localStorage.getItem(KEY) || 'null'); } catch { return null; } };
+  const saveCopy = (d) => localStorage.setItem(KEY, JSON.stringify(d));
+  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() :
+    'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
+  const nice = t => (typeof inventoryCatalog !== 'undefined' && inventoryCatalog[t]?.name) || t.replace(/-/g, ' ');
+  const listItems = items => {
+    const c = {};
+    for (const i of items) { const t = i.type || i; c[t] = (c[t] || 0) + 1; }
+    return Object.entries(c).sort((a, b) => b[1] - a[1]).map(([t, n]) => n + ' × ' + nice(t)).join('\n');
+  };
+  const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+
+  // ----- What the game's server says about pasted items --------------------
+  // Each placed item needs a server confirmation before Save. After a paste,
+  // the replies are counted and any refusal is shown with the server's own
+  // reason (and logged in the console), so a failed Save can be explained.
+  const watch = { active: false, ids: new Set(), ok: 0, failed: [], saveError: '' };
+  const note = (...a) => { try { console.info('[AK-47 Plugin] Room Copier:', ...a); } catch {} };
+  const reasonOf = (j, status) => (j && (j.error || j.message || j.reason)) || ('HTTP ' + status);
+  if (!window.__mpRoomCopierFetch) {
+    window.__mpRoomCopierFetch = true;
+    const origFetch = window.fetch;
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      const p = origFetch.apply(this, arguments);
+      if (watch.active && /\/api\/(room\/placement|save)(\?|$)/.test(url)) {
+        p.then((res) => {
+          let body = {};
+          try { body = JSON.parse((init && init.body) || '{}'); } catch {}
+          res.clone().json().catch(() => ({})).then((j) => {
+            if (/placement/.test(url)) {
+              const item = body.item || {};
+              if (!watch.ids.has(item.id)) return;
+              if (res.ok && j && j.receipt) watch.ok++;
+              else { watch.failed.push({ type: item.type, reason: reasonOf(j, res.status) }); note('not confirmed:', item.type, res.status, reasonOf(j, res.status)); }
+              showProgress();
+            } else if (!res.ok) {
+              watch.saveError = reasonOf(j, res.status);
+              note('save refused:', res.status, watch.saveError, '| confirmed', watch.ok, 'of', watch.ids.size, 'pasted items');
+              showProgress(true);
+            }
+          });
+        }, () => {});
+      }
+      return p;
+    };
+  }
+  let progressTimer = 0;
+  function showProgress(afterSave) {
+    clearTimeout(progressTimer);
+    progressTimer = setTimeout(() => {
+      const total = watch.ids.size;
+      if (!total) return;
+      let text = 'Confirming pasted items with the game: ' + watch.ok + ' of ' + total + '.';
+      if (watch.failed.length) {
+        const reasons = {};
+        for (const f of watch.failed) (reasons[f.reason] = reasons[f.reason] || []).push(f.type);
+        text += '\n\nNot confirmed (' + watch.failed.length + '):\n' +
+          Object.entries(reasons).map(([r, ts]) => '• ' + r + '\n' + listItems(ts)).join('\n');
+      } else if (watch.ok >= total) text += ' All done: press SAVE.';
+      if (afterSave && watch.saveError) text += '\n\nSave refused: ' + watch.saveError;
+      say2(text, Boolean(watch.failed.length || (afterSave && watch.saveError)));
+    }, afterSave ? 50 : 400);
+  }
+
+  // ----- copied from the game's private code (unchanged) -----
+  function savedFurnitureOffset(type) {
+ const item = HOME_COLLECTION[type];
+ if (!item?.originalLayoutWidth) return null;
+ if(item.originalFloorPivot)return {
+  x:(item.originalLayoutWidth*item.originalFloorPivot[0]-item.width*item.floorPivot[0])*currentRoomScaleFactor,
+  y:(item.originalLayoutHeight*item.originalFloorPivot[1]-item.height*item.floorPivot[1])*currentRoomScaleFactor
+ };
+ const delta = (item.originalLayoutWidth - item.width) * currentRoomScaleFactor;
+ const heightDelta=item.originalLayoutHeight?(item.originalLayoutHeight-item.height)*currentRoomScaleFactor:delta;
+ return {x:delta * item.floorPivot[0], y:heightDelta * item.floorPivot[1]};
+}
+function adjustStarterSurfacePositions(items, nodes, spanWidth, spanHeight, saving) {
+ if (!items.some(item => item.parent)) return items;
+ const byId = new Map(items.map(item => [item.id, item]));
+ const scaleOf = item => {
+  const art = HOME_COLLECTION[item.type];
+  return (item.type.startsWith('first-flat-') || item.type.startsWith('victorian-')) && art?.originalLayoutWidth ? art.width / art.originalLayoutWidth : 1;
+ };
+ if (!items.some(item => item.parent && byId.has(item.parent) && scaleOf(byId.get(item.parent)) !== 1)) return items;
+
+ const anchors = new Map(), offsets = new Map();
+ function anchor(item) {
+  if (anchors.has(item.id)) return anchors.get(item.id);
+  const node = nodes.get(item.id), art = HOME_COLLECTION[item.type];
+  const pivot = art?.floorPivots?.[item.rotation] || art?.floorPivot || [.5, 1];
+  const offset = savedFurnitureOffset(item.type);
+  const value = {
+   x:item.x + ((offset?.x || 0) + parseFloat(node.style.width) * pivot[0]) / spanWidth,
+   y:item.y + ((offset?.y || 0) + parseFloat(node.style.height) * pivot[1]) / spanHeight
+  };
+  anchors.set(item.id, value);
+  return value;
+ }
+ function placementOffset(item) {
+  if (offsets.has(item.id)) return offsets.get(item.id);
+  const value = {x:0, y:0};
+  offsets.set(item.id, value);
+  const parent = byId.get(item.parent);
+  if (!parent) return value;
+  const inherited = placementOffset(parent);
+  value.x = inherited.x;
+  value.y = inherited.y;
+  const scale = scaleOf(parent);
+  if (scale !== 1) {
+   const childAnchor = anchor(item), parentAnchor = anchor(parent);
+   const delta = (saving ? 1 / scale : scale) - 1;
+   value.x += delta * (childAnchor.x - parentAnchor.x);
+   value.y += delta * (childAnchor.y - parentAnchor.y);
+  }
+  return value;
+ }
+ return items.map(item => {
+  const delta = placementOffset(item);
+  return delta.x || delta.y ? {...item, x:item.x+delta.x, y:item.y+delta.y} : item;
+ });
+}
+
+  // -----------------------------------------------------------
+
+  const isEditing = () => { try { return editMode === true; } catch { return false; } };
+  function ready() {
+    try {
+      return typeof furnitureLayer !== 'undefined' && typeof getRenderedRoomRect === 'function' &&
+        typeof addFourViewFurniture === 'function' && typeof getFurnitureCatalogType === 'function';
+    } catch { return false; }
+  }
+  const colours = () => { try { return window.MiPlanetRoomColours?.get() || {}; } catch { return {}; } };
+  const furnitureNodes = () => [...furnitureLayer.querySelectorAll('.furniture')];
+  function countTypes(nodes) {
+    const c = Object.create(null);
+    for (const n of nodes) { const t = getFurnitureCatalogType(n); c[t] = (c[t] || 0) + 1; }
+    return c;
+  }
+  function roomLimitInfo(domCount) {
+    // The game shows "Room items: X / Y"; Y is this room's limit.
+    const m = (document.getElementById('room-item-count-used')?.textContent || '').match(/(\d+)\s*\/\s*(\d+)/);
+    const limit = m ? +m[2] : 150, used = m ? +m[1] : domCount;
+    return { limit, reserved: Math.max(0, used - domCount) };
+  }
+
+  // ----- COPY: same as the game's own save format -----
+  function readLayout() {
+    const rect = getRenderedRoomRect();
+    const furniture = furnitureNodes();
+    const ids = new Map(furniture.map(i => [i.id, i.id.startsWith('mp-item-') ? i.id : 'mp-item-' + uuid()]));
+    const nodes = new Map(furniture.map(i => [ids.get(i.id), i]));
+    const items = furniture.map(i => {
+      const type = getFurnitureCatalogType(i), offset = savedFurnitureOffset(type);
+      return {
+        id: ids.get(i.id), type,
+        x: (parseFloat(i.style.left) - rect.left - (offset?.x || 0)) / rect.width,
+        y: (parseFloat(i.style.top) - rect.top - (offset?.y || 0)) / rect.height,
+        rotation: Number(i.dataset.rotation || 0),
+        depth: getFurnitureDepthLevel(i),
+        parent: ids.get(i.dataset.surfaceParent) || null,
+        surface: i.dataset.placeOnSurface === 'true'
+      };
+    });
+    return {
+      coordinates: 'room-v1', floor: floorImage.dataset.design, walls: wallImage.dataset.design, ...colours(),
+      items: adjustStarterSurfacePositions(items, nodes, rect.width, rect.height, true)
+    };
+  }
+
+  function copyRoom() {
+    if (!ready()) return say2('The game is still loading. Try again in a moment.', true);
+    let layout;
+    try { layout = readLayout(); } catch (e) { return say2('Copy failed: ' + e.message, true); }
+    if (!layout.items.length) return say2('This room has no items to copy.', true);
+    const name = document.querySelector('#room-panel-title, .room-title')?.textContent?.trim() || 'room';
+    saveCopy({ format: 'mp-room-copier', version: 2, copiedAt: Date.now(), fromName: name, layout });
+    say2('Copied ' + plural(layout.items.length, 'item') + ':\n' + listItems(layout.items) +
+      '\n\nGo to the other room, press Edit, then Paste.');
+  }
+
+  // ----- PASTE: rebuild items the way the game's room loader does -----
+  function createItem(d) {
+    const ctors = {
+      'eball': addEBall, 'square-glass-table': addSquareGlassTable, 'tudor-side-table': addTudorSideTable,
+      'golden-lava-lamp': addGoldenLavaLamp, 'glass-fireplace': addGlassFireplace, 'dance-floor': addDanceFloor,
+      'blue-fall': addBlueFall, 'fusion-fire': addFusionFire
+    };
+    if (ctors[d.type]) return ctors[d.type](0, 0, true);
+    if (d.type.startsWith('modern-coffee-table-')) return addModernCoffeeTable(d.type.endsWith('white') ? 'white' : 'black', 0, 0, true);
+    return addFourViewFurniture(d.type, 0, 0, d.rotation, true);
+  }
+
+  function buildItems(list, replace) {
+    const rect = getRenderedRoomRect();
+    const old = furnitureNodes();
+    const created = [], map = new Map();
+    const prevSelect = typeof selectFurniture === 'function' ? selectFurniture : null;
+    try { if (prevSelect) selectFurniture = () => {}; } catch {}
+    try {
+      for (const d of list) { const i = createItem(d); i.id = d.id; created.push(i); map.set(d.id, i); }
+      for (const [i, w, h] of created.map(i => [i, i.offsetWidth, i.offsetHeight])) {
+        if (!i.dataset.roomBaseWidth) { i.dataset.roomBaseWidth = w; i.dataset.roomBaseHeight = h; }
+      }
+      for (const i of created) prepareFurnitureForCurrentRoomScale(i);
+      for (const i of created) {
+        switch (getFurnitureCatalogType(i)) {
+          case 'eball': setEballFrame(i.querySelector('.eball-image'), currentEballFrame); break;
+          case 'dance-floor': setDanceFloorFrame(i.querySelector('.dance-floor-image'), currentDanceFloorFrame); break;
+          case 'golden-lava-lamp': setLavaLampFrame(i.querySelector('.golden-lava-lamp-image'), currentLavaLampFrame); break;
+          case 'glass-fireplace': setGlassFireplaceFrame(i.querySelector('.glass-fireplace-fire'), currentGlassFireplaceFrame); break;
+        }
+      }
+    } catch (e) {
+      for (const i of created) { try { unregisterFurnitureRuntime(i); } catch {} i.remove(); }
+      throw e;
+    } finally { try { if (prevSelect) selectFurniture = prevSelect; } catch {} }
+
+    if (replace) for (const i of old) { try { unregisterFurnitureRuntime(i); } catch {} i.remove(); }
+
+    const restored = adjustStarterSurfacePositions(list, map, rect.width, rect.height, false);
+    for (const d of restored) {
+      const i = map.get(d.id), offset = savedFurnitureOffset(d.type);
+      i.style.left = (rect.left + d.x * rect.width + (offset?.x || 0)) + 'px';
+      i.style.top = (rect.top + d.y * rect.height + (offset?.y || 0)) + 'px';
+      i.dataset.rotation = d.rotation;
+      i.dataset.placeOnSurface = String(!!d.surface);
+      i.dataset.depth = String(Number.isInteger(d.depth) ? Math.max(-10, Math.min(10, d.depth)) : 0);
+      if (HOME_COLLECTION[d.type]?.wallDrop) {
+        const mount = fitWallMount(i, parseFloat(i.style.left));
+        if (mount) { i.style.left = mount.x + 'px'; i.style.top = mount.y + 'px'; i.dataset.placeOnSurface = 'false'; }
+      }
+      try { applyFurnitureItemState(i, d); } catch {}
+      delete i.dataset.doorRoom; // door links aren't copied between rooms
+      if (i.querySelector('.four-view-furniture-image')) updateFourViewFurnitureRotation(i);
+      else if (d.type.startsWith('modern-coffee-table-')) updateModernCoffeeTableRotation(i);
+      else if (d.type === 'fusion-fire') resetFusionFireVisual(i, currentFusionFireFrame, d.rotation);
+      else if (d.type === 'blue-fall') setBlueFallFrame(i.querySelector('.blue-fall-image'), currentBlueFallFrame, d.rotation);
+      registerFurnitureRuntime(i, false);
+      invalidateFurnitureGeometry(i);
+    }
+    for (const d of list) if (d.parent && map.has(d.parent)) attachToSurface(map.get(d.id), map.get(d.parent), true);
+  }
+
+  function paste(mode) {
+    const data = loadCopy();
+    if (!data) return say2('Nothing copied yet. Go to a room and press Copy room first.', true);
+    if (!ready()) return say2('The game is still loading. Try again in a moment.', true);
+    if (!isEditing()) return say2('Open Edit mode first, then press Paste.', true);
+    if (document.getElementById('save-edit-button')?.disabled) return say2('Wait for the pad to finish saving.', true);
+    try { if (typeof finishFurnitureDrag === 'function') finishFurnitureDrag(); } catch {}
+    try { if (playerState?.seatedOn) standUpFromSeat(); } catch {}
+
+    // What you can still place: the editor's inventory, plus whatever this paste removes.
+    try { window.refreshMiPlanetVisibleInventory?.(); } catch {}
+    const current = furnitureNodes();
+    const avail = Object.assign(Object.create(null), ownedInventory);
+    if (mode === 'replace') for (const [t, n] of Object.entries(countTypes(current))) avail[t] = (avail[t] || 0) + n;
+    const keepCount = mode === 'add' ? current.length : 0;
+    const { limit, reserved } = roomLimitInfo(current.length);
+    const space = Math.max(0, limit - reserved);
+
+    const idMap = new Map(), skipped = {};
+    let notOwned = 0, full = 0, used = keepCount;
+    for (const it of data.layout.items) {
+      if (!((avail[it.type] || 0) > 0)) { notOwned++; skipped[it.type] = (skipped[it.type] || 0) + 1; continue; }
+      if (used >= space) { full++; skipped[it.type] = (skipped[it.type] || 0) + 1; continue; }
+      avail[it.type]--; used++;
+      idMap.set(it.id, 'mp-item-' + uuid());
+    }
+    const list = data.layout.items.filter(i => idMap.has(i.id)).map(i => ({
+      ...i, id: idMap.get(i.id), parent: i.parent && idMap.has(i.parent) ? idMap.get(i.parent) : null
+    }));
+
+    try { buildItems(list, mode === 'replace'); }
+    catch (e) { return say2('Paste failed: ' + e.message + '. Press Cancel to restore the room.', true); }
+
+    // Floor, walls and colours (only ones you own)
+    const keptFinish = [];
+    if (mode === 'replace') {
+      for (const [slot, img, set] of [['floor', floorImage, setRoomFloor], ['walls', wallImage, setRoomWall]]) {
+        const d = data.layout[slot];
+        if (!d || d === img.dataset.design) continue;
+        if (typeof ownsEditFinish === 'function' && ownsEditFinish(d, slot)) { try { set(d); } catch {} }
+        else keptFinish.push(slot);
+      }
+      const col = {};
+      for (const k of Object.keys(data.layout)) if (!BASE_KEYS.has(k)) col[k] = data.layout[k];
+      try { if (Object.keys(col).length) window.MiPlanetRoomColours?.load({ ...colours(), ...col }); } catch {}
+    }
+
+    for (const fn of ['updateAllDepth', 'positionPlayer', 'updateEditControls', 'syncSelectedRoomDesigns']) {
+      try { const f = (0, eval)(fn); if (typeof f === 'function') f(); } catch {}
+    }
+    try { window.MiPlanetRoomColours?.sync(); } catch {}
+    try { window.refreshMiPlanetVisibleInventory?.(); } catch {}
+    // The game confirms every placed item with its server (a receipt per item,
+    // asked for when you drop it by hand); Save is refused for items without
+    // one. Pasted items ask for theirs the same way.
+    // The game only asks for a receipt when a drag ends (finishFurnitureDrag),
+    // so each pasted item "finishes a drag" where it already is. Its surface
+    // snapping is paused for that moment so nothing moves; items sitting on
+    // other items get theirs through the item underneath, as in the game.
+    Object.assign(watch, { active: true, ids: new Set(list.map(i => i.id)), ok: 0, failed: [], saveError: '' });
+    note('pasted', list.length, 'items; asking the game to confirm them');
+    try {
+      if (typeof finishFurnitureDrag === 'function' && typeof draggingFurniture !== 'undefined') {
+        const pasted = new Set(list.map(i => i.id));
+        for (const it of list) {
+          if (it.parent && pasted.has(it.parent)) continue;
+          const n = document.getElementById(it.id);
+          if (!n) continue;
+          const snap = n.dataset.placeOnSurface;
+          if (snap !== undefined) delete n.dataset.placeOnSurface;
+          try { draggingFurniture = n; finishFurnitureDrag(); }
+          finally { if (snap !== undefined) n.dataset.placeOnSurface = snap; if (draggingFurniture === n) draggingFurniture = null; }
+        }
+      }
+    } catch {}
+
+    let text = 'Pasted ' + plural(list.length, 'item') + (mode === 'add' ? ' (added to what was here)' : '') + '.';
+    if (notOwned) text += ' Skipped ' + notOwned + ' not in your inventory.';
+    if (full) text += ' Skipped ' + full + ' over the room limit.';
+    if (keptFinish.length) text += ' Kept your own ' + keptFinish.join(' & ') + ' (copied one not owned).';
+    if (list.length) text += '\n\nPasted:\n' + listItems(list);
+    const skippedTypes = Object.entries(skipped).flatMap(([t, n]) => Array(n).fill(t));
+    if (skippedTypes.length) text += '\n\nSkipped:\n' + listItems(skippedTypes);
+    text += '\n\nPress SAVE to keep it, or Cancel to undo.';
+    say2(text);
+  }
+
+  // ----- UI: Copy and Paste buttons in the Edit Pad bar, after "Clear furniture" -----
+  const style = document.createElement('style');
+  style.textContent = `
+  #game #edit-room-tools #mprc-copy{border-left:1px solid #d3dfe6;border-radius:0}
+  #game #edit-room-tools #mprc-paste:disabled{opacity:.45;cursor:default}
+  @media(max-width:740px){
+   #game #edit-room-tools{justify-content:space-between;gap:0;overflow:hidden}
+   #game #edit-room-tools button{flex:1 1 auto;min-width:0;padding:2px 3px;font-size:11.5px}
+  }
+  @media(max-width:400px){
+   #game #edit-room-tools button{padding:2px 2px;font-size:10.5px;letter-spacing:-.2px}
+  }
+  #mprc-toast{position:fixed;z-index:2147483600;width:236px;max-width:calc(100vw - 12px);overflow:hidden;
+   color:#eee;background:rgba(24,25,27,.97);border:1px solid #505257;border-radius:10px;
+   box-shadow:0 5px 20px rgba(0,0,0,.35);font:12px/1.4 -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;user-select:none}
+  #mprc-toast *{box-sizing:border-box}
+  #mprc-toast[hidden]{display:none}
+  #mprc-head{display:flex;align-items:center;justify-content:space-between;height:32px;padding:0 9px;background:#242424;font-weight:700;overflow:hidden}
+  #mprc-head>span{white-space:nowrap}
+  #mprc-toast #mprc-x{all:unset;color:#fff;font-size:16px;line-height:1;cursor:pointer;padding:0 3px;flex-shrink:0}
+  #mprc-body{padding:8px 10px;max-height:150px;overflow-y:auto;white-space:pre-wrap;-webkit-overflow-scrolling:touch}
+  #mprc-toast.err #mprc-body{color:#ffb3b6}`;
+  document.head.append(style);
+
+  const copyBtn = document.createElement('button'); copyBtn.id = 'mprc-copy'; copyBtn.type = 'button'; copyBtn.textContent = 'Copy';
+  const pasteBtn = document.createElement('button'); pasteBtn.id = 'mprc-paste'; pasteBtn.type = 'button'; pasteBtn.textContent = 'Paste';
+  const toast = document.createElement('div'); toast.id = 'mprc-toast'; toast.hidden = true;
+  document.body.append(toast);
+  for (const ev of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'touchstart', 'touchend'])
+    toast.addEventListener(ev, e => e.stopPropagation());
+  const safe = fn => () => { try { fn(); } catch (e) { say2('Something went wrong: ' + e.message, true); } };
+  copyBtn.onclick = safe(copyRoom);
+  pasteBtn.onclick = safe(() => paste('replace'));
+
+  function placeToast() {
+    // Sit just above the Edit Pad bar, lined up with its left edge.
+    const bar = document.getElementById('edit-bar')?.getBoundingClientRect();
+    toast.style.left = Math.max(6, bar ? bar.left : 6) + 'px';
+    toast.style.bottom = (bar && bar.height ? window.innerHeight - bar.top + 6 : 10) + 'px';
+  }
+  // Popup window: header (with the PrøxyLAB banner) + short scrolling body.
+  toast.innerHTML = '<div id="mprc-head"><span>Room Copier</span><button id="mprc-x" type="button" title="Close">×</button></div><div id="mprc-body"></div>';
+  const title = toast.querySelector('#mprc-head > span'), body = toast.querySelector('#mprc-body');
+  toast.querySelector('#mprc-x').onclick = () => { toast.hidden = true; };
+
+  const BANNER_TEXT = '🇺🇸 Made by PrøxyLAB';
+  const bannerStyle = { display: 'inline-block', width: 'fit-content', maxWidth: '100%', padding: '4px 8.5px', color: '#FFFFFF',
+    background: '#242424', border: '1px solid #555555', borderRadius: '6px', fontSize: '11px', lineHeight: '1', fontWeight: '700' };
+  let bannerRun = 0;
+  function showBanner() {
+    const run = ++bannerRun;
+    title.removeAttribute('style');
+    title.style.transition = 'none'; title.style.opacity = '0'; title.style.transform = 'translateY(-2px)';
+    title.textContent = BANNER_TEXT; Object.assign(title.style, bannerStyle);
+    requestAnimationFrame(() => {
+      if (run !== bannerRun) return;
+      title.style.transition = 'opacity 250ms ease, transform 250ms ease'; title.style.opacity = '1'; title.style.transform = 'translateY(0)';
+    });
+    setTimeout(() => {
+      if (run !== bannerRun) return;
+      title.style.opacity = '0'; title.style.transform = 'translateY(-2px)';
+      setTimeout(() => {
+        if (run !== bannerRun) return;
+        title.removeAttribute('style'); title.textContent = 'Room Copier';
+        title.style.opacity = '0'; title.style.transition = 'opacity 250ms ease';
+        requestAnimationFrame(() => { if (run === bannerRun) title.style.opacity = '1'; });
+      }, 200);
+    }, 1500);
+  }
+
+  function say2(text, err = false) {
+    body.textContent = text; body.scrollTop = 0;
+    toast.className = err ? 'err' : ''; toast.hidden = false;
+    placeToast(); refresh();
+    showBanner();
+  }
+  function refresh() {
+    const data = loadCopy();
+    pasteBtn.disabled = !data;
+    pasteBtn.title = data ? 'Paste ' + plural(data.layout.items.length, 'item') : 'Copy a room first';
+    copyBtn.title = 'Copy every item in this room';
+  }
+  function install() {
+    const tools = document.getElementById('edit-room-tools');
+    if (!tools) return false;
+    if (!tools.contains(copyBtn)) tools.append(copyBtn, pasteBtn);
+    refresh();
+    return true;
+  }
+  if (!install()) { const t = setInterval(() => { if (install()) clearInterval(t); }, 1000); }
+  // Hide the message when leaving Edit mode; refresh Paste when entering it.
+  new MutationObserver(() => { if (document.body.classList.contains('room-editing')) { install(); } else toast.hidden = true; })
+    .observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  window.addEventListener('resize', () => { if (!toast.hidden) placeToast(); });
+  window.addEventListener('storage', e => { if (e.key === KEY) refresh(); });
+})();
+
+}
+
 const startRest = () => {
   run('Farkle', akFarkle);
   run('Bingo', akBingo);
+  run('Room Copier', akRoomCopier);
   setTimeout(() => console.log(TAG, root.dataset.hexedRunning ? 'plugged into the Game Window.' : 'running without the Game Window (each game uses its backup on-screen button).'), 3000);
 };
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(startRest, 0), { once: true });
