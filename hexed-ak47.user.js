@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AK-47 Plugin
 // @namespace    https://miplanetgame.com/proxylab
-// @version      6.5
-// @description  Plug-in Euronymous1605. Farkle overlays, Bingo, Auto Mini Golf, Auto Bartender, the rating-number quick clear (mud, candy canes, upvote) and the Room Copier in one script, with each game's buttons in the Game Hub bar.
+// @version      6.7
+// @description  Plug-in Euronymous1605. Farkle overlays, Bingo, Auto Mini Golf, Auto Bartender, auto-collect in the room you're in (mud, candy canes; click the rating number to also upvote) the Room Copier and Factory Auto in one script, with each game's buttons in the Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
 // @match        *://*.miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '6.5', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '6.7', hubBar: HX_HUBBAR };
 
 // ===== 1. Farkle Numerical Overlays =====
 function akFarkle() {
@@ -2905,15 +2905,17 @@ function akQuickClear() {
     (document.head || document.documentElement).appendChild(quickStyle);
 
     let quickBusy = false;
+    let voteAfter = false;   // rating number clicked while auto-collect was sweeping
+    const upvote = () => {
+        const voteBtn = document.querySelector('button.room-vote-up');
+        if (voteBtn && voteBtn.isConnected && !voteBtn.disabled && !isVoteAlreadyActive(voteBtn)) voteBtn.click();
+    };
     const quickClearPad = async () => {
-        if (quickBusy) return;
+        if (quickBusy) { voteAfter = true; return; }   // a sweep is running: vote when it's done
         quickBusy = true;
         try {
             await sweepPad(8000);
-            const voteBtn = document.querySelector('button.room-vote-up');
-            if (voteBtn && voteBtn.isConnected && !voteBtn.disabled && !isVoteAlreadyActive(voteBtn)) {
-                voteBtn.click();
-            }
+            upvote();
         } catch (err) {
             LOG('quick clear error:', err);
         } finally {
@@ -2939,6 +2941,36 @@ function akQuickClear() {
     };
     plainScore();
     setInterval(plainScore, 1000);
+
+    // --- Auto-collect: as soon as mud or candy canes show up in the room you're in,
+    // pick them all up (same order as above). Collect only: it never votes.
+    const editing = () => document.body.classList.contains('room-editing');
+    let autoTimer = 0;
+    const autoCollect = () => {
+        clearTimeout(autoTimer);
+        autoTimer = setTimeout(async () => {
+            if (quickBusy || editing()) return;
+            if (!mudSpots().length && !caneButtons().length) return;
+            quickBusy = true;
+            try { await sweepPad(8000); } catch (err) { LOG('auto-collect error:', err); }
+            finally { quickBusy = false; }
+            if (voteAfter) { voteAfter = false; upvote(); }
+            if (mudSpots().length || caneButtons().length) autoCollect();   // more showed up meanwhile
+        }, 400);   // let the room finish drawing them
+    };
+    // Lag-free: watch only the game's two pickup layers (mud and candy canes), not the page.
+    const layerWatch = new MutationObserver((records) => {
+        if (records.some((r) => r.addedNodes.length)) autoCollect();
+    });
+    const watched = new Set();
+    const attachLayers = () => {
+        for (const id of ['mp-pad-cleaning', 'mp-candy-canes']) {
+            const el = document.getElementById(id);
+            if (el && !watched.has(el)) { watched.add(el); layerWatch.observe(el, { childList: true }); autoCollect(); }
+        }
+    };
+    attachLayers();
+    setInterval(attachLayers, 5000);   // the game creates the layers once; this just picks them up
 
     // Room Automation was removed: clear what it saved, so nothing tries to resume it.
     try { sessionStorage.removeItem('mpPadAutomationState'); } catch (_) {}
@@ -3392,6 +3424,125 @@ function adjustStarterSurfacePositions(items, nodes, spanWidth, spanHeight, savi
 
 }
 
+// ===== 7. Factory Auto =====
+// Keeps the factory working the whole time you're online: collects finished orders
+// and fills every free bay slot with the order that makes the most profit per hour.
+// Lag-free: no polling loop. It checks once, then sleeps until the next order is due
+// (5 minutes at most), using the game's own factory requests on your logged-in session.
+// It stays out of the way while the factory window is open.
+function akFactoryAuto() {
+(() => {
+    'use strict';
+    if (window.__akFactoryAuto) return;
+    window.__akFactoryAuto = true;
+
+    const LOG = (...a) => console.log('[AK-47 Plugin] Factory:', ...a);
+    const KEEP_CREDITS = 0;          // never spend below this many credits on materials
+    const MAX_SLEEP_MS = 5 * 60000;  // look again at least every 5 minutes
+    const STEP_GAP_MS = 400;         // between two factory actions
+
+    // The game's security token rides along on its own requests: remember it.
+    let csrf = '';
+    const origFetch = window.fetch;
+    window.fetch = function (input, init) {
+        try {
+            const h = init && init.headers;
+            const t = h && (typeof h.get === 'function' ? h.get('X-CSRF-Token') : h['X-CSRF-Token']);
+            if (t) csrf = t;
+        } catch (_) {}
+        return origFetch.apply(this, arguments);
+    };
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+    async function api(path, body) {
+        const r = await origFetch('/api/' + path, {
+            method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store',
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+            body: body === undefined ? undefined : JSON.stringify(body)
+        });
+        let v = null;
+        try { v = await r.json(); } catch (_) {}
+        if (!r.ok) { const e = Error((v && v.error) || ('HTTP ' + r.status)); e.status = r.status; throw e; }
+        return v;
+    }
+
+    // Don't act while you're using the factory yourself, or while one of your own
+    // factory actions is still being confirmed.
+    const factoryWindowOpen = () => !!document.querySelector('.mp-view-factory, .mp-view-factory-confirm, .mp-view-factory-rename');
+    const ownActionPending = () => {
+        try { for (let i = 0; i < sessionStorage.length; i++) if (sessionStorage.key(i).startsWith('miplanet-factory-action:')) return true; } catch (_) {}
+        return false;
+    };
+
+    // Best order right now: the most profit per hour among unlocked products you can pay for.
+    const bestQuote = (data) => {
+        let best = null;
+        for (const p of data.products || []) {
+            if (!p.unlocked) continue;
+            for (const q of p.quotes || []) {
+                if (!(q.duration > 0) || data.balance - q.cost < KEEP_CREDITS) continue;
+                const rate = q.profit / q.duration;
+                if (!best || rate > best.rate) best = { q, rate };
+            }
+        }
+        return best && best.q;
+    };
+
+    async function cycle() {
+        if (!csrf) return 60000;                           // no token yet: wait for the game's next request
+        if (factoryWindowOpen() || ownActionPending()) return 30000;
+        let data = await api('factory?history=0');
+        if (!data || !data.opened) return MAX_SLEEP_MS;   // open your factory once in the game first
+
+        // 1) Collect everything that's finished.
+        const ready = (data.orders || []).filter((o) => o.status === 'ready').map((o) => o.id);
+        if (ready.length) {
+            data = await api('factory/claim?history=0', { ids: ready, revision: data.revision, key: uuid() });
+            if (data && data.result) LOG('collected', data.result.payout, 'credits,', data.result.profit, 'profit');
+            await sleep(STEP_GAP_MS);
+        }
+
+        // 2) Fill every free slot on every unlocked bay with the best order.
+        for (let guard = 0; guard < 40; guard++) {
+            if (factoryWindowOpen() || ownActionPending()) break;
+            if ((data.orders || []).length >= data.maxStored) break;           // storage full
+            const line = (data.lines || []).find((l) => l.unlocked && l.occupied < data.queueLimit);
+            if (!line) break;
+            const q = bestQuote(data);
+            if (!q) break;                                                    // can't afford materials
+            data = await api('factory/order?history=0', { line: line.id, product: q.product, contract: q.contract, revision: data.revision, key: uuid() });
+            LOG('started', q.product, '(' + q.contract + ') on bay', line.id, '· +' + q.profit, 'profit');
+            await sleep(STEP_GAP_MS);
+        }
+
+        // 3) Sleep until the next order is due.
+        const now = (data.serverNow || Date.now());
+        const ends = (data.orders || []).filter((o) => o.status !== 'ready').map((o) => o.ends - now).filter((ms) => ms > 0);
+        return Math.min(MAX_SLEEP_MS, ends.length ? Math.min(...ends) + 2000 : MAX_SLEEP_MS);
+    }
+
+    let timer = 0, running = false;
+    async function tick() {
+        clearTimeout(timer);
+        if (running) return;
+        running = true;
+        let wait = 60000;
+        try { wait = await cycle(); }
+        catch (e) {
+            LOG('paused:', e.message);
+            wait = e.status === 429 ? 60000 : e.status === 428 ? 10 * 60000 : 2 * 60000;
+        } finally { running = false; }
+        timer = setTimeout(tick, Math.max(2000, wait));
+    }
+    // First look once the game has made a request (so the token is known).
+    const start = setInterval(() => { if (csrf) { clearInterval(start); tick(); } }, 2000);
+    // After you close the factory window, look again soon.
+    new MutationObserver(() => { if (!factoryWindowOpen() && !running) { clearTimeout(timer); timer = setTimeout(tick, 5000); } })
+        .observe(document.body, { childList: true });
+})();
+}
+
 // Mini Golf starts now so it can read the course data from the very first shot.
 run('Mini Golf', akMiniGolf);
 const startRest = () => {
@@ -3400,6 +3551,7 @@ const startRest = () => {
   run('Bartender', akBartender);
   run('Rating-number quick clear', akQuickClear);
   run('Room Copier', akRoomCopier);
+  run('Factory Auto', akFactoryAuto);
   setTimeout(() => console.log(TAG, root.dataset.hexedRunning ? 'plugged into the Game Window.' : 'running without the Game Window (each game uses its backup on-screen button).'), 3000);
 };
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(startRest, 0), { once: true });
