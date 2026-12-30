@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AK-47 Plugin
 // @namespace    https://miplanetgame.com/proxylab
-// @version      6.8
+// @version      6.10
 // @description  Plug-in Euronymous1605. Farkle overlays, Bingo, Auto Mini Golf, Auto Bartender, auto-collect in the room you're in (mud, candy canes; click the rating number to also upvote) the Room Copier, Factory Auto and Reverse Pad in one script, with each game's buttons in the Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
@@ -24,6 +24,28 @@ const root = document.documentElement;
 if (root.dataset.hexedAk47Running === '1') return;
 root.dataset.hexedAk47Running = '1';
 const run = (name, part) => { try { part(); } catch (err) { console.error(TAG, name + ' failed to start:', err); } };
+
+// The game's security token (for Factory Auto). Caught from the very start: from the login
+// reply (/api/me) and from the header the game sends with every request after that.
+const HX_TOKEN = { csrf: '' };
+(() => {
+  const of = window.fetch;
+  if (typeof of !== 'function') return;
+  window.fetch = function (input, init) {
+    let url = '';
+    try {
+      url = typeof input === 'string' ? input : (input && input.url) || '';
+      const h = init && init.headers;
+      const t = h && (typeof h.get === 'function' ? h.get('X-CSRF-Token') : h['X-CSRF-Token']);
+      if (t) HX_TOKEN.csrf = t;
+    } catch (_) {}
+    const p = of.apply(this, arguments);
+    if (/\/api\/me(\?|$)/.test(url)) {
+      p.then((r) => r.clone().json()).then((j) => { if (j && typeof j.csrf === 'string' && j.csrf) HX_TOKEN.csrf = j.csrf; }).catch(() => {});
+    }
+    return p;
+  };
+})();
 
 // Game Hub bar buttons, shared by every game (one slot per game, left of "−").
   const HX_HUBBAR = (() => {
@@ -335,7 +357,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '6.8', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '6.10', hubBar: HX_HUBBAR };
 
 // ===== 1. Farkle Numerical Overlays =====
 function akFarkle() {
@@ -3441,24 +3463,33 @@ function akFactoryAuto() {
     const MAX_SLEEP_MS = 5 * 60000;  // look again at least every 5 minutes
     const STEP_GAP_MS = 400;         // between two factory actions
 
-    // The game's security token rides along on its own requests: remember it.
-    let csrf = '';
+    // The game's security token, caught at the very start (see HX_TOKEN at the top).
     const origFetch = window.fetch;
-    window.fetch = function (input, init) {
-        try {
-            const h = init && init.headers;
-            const t = h && (typeof h.get === 'function' ? h.get('X-CSRF-Token') : h['X-CSRF-Token']);
-            if (t) csrf = t;
-        } catch (_) {}
-        return origFetch.apply(this, arguments);
-    };
+    const token = () => HX_TOKEN.csrf;
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    // Timer that the browser doesn't slow down much when the game tab is in the background
+    // (a small worker), raced with a normal timer in case the worker is blocked.
+    const later = (() => {
+        let w = null, n = 0;
+        const pending = new Map();
+        try {
+            w = new Worker(URL.createObjectURL(new Blob(['onmessage=(e)=>{setTimeout(()=>postMessage(e.data.id),e.data.ms)}'], { type: 'text/javascript' })));
+            w.onmessage = (e) => { const f = pending.get(e.data); if (f) { pending.delete(e.data); f(); } };
+        } catch (_) { w = null; }
+        return (fn, ms) => {
+            let done = false;
+            const once = () => { if (!done) { done = true; fn(); } };
+            const t = setTimeout(once, ms);
+            if (w) { const id = ++n; pending.set(id, once); w.postMessage({ id, ms }); }
+            return { cancel() { done = true; clearTimeout(t); } };
+        };
+    })();
     const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
     async function api(path, body) {
         const r = await origFetch('/api/' + path, {
             method: body === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store',
-            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': token() },
             body: body === undefined ? undefined : JSON.stringify(body)
         });
         let v = null;
@@ -3470,10 +3501,34 @@ function akFactoryAuto() {
     // Don't act while you're using the factory yourself, or while one of your own
     // factory actions is still being confirmed.
     const factoryWindowOpen = () => !!document.querySelector('.mp-view-factory, .mp-view-factory-confirm, .mp-view-factory-rename');
-    const ownActionPending = () => {
-        try { for (let i = 0; i < sessionStorage.length; i++) if (sessionStorage.key(i).startsWith('miplanet-factory-action:')) return true; } catch (_) {}
-        return false;
+    const pendingKey = () => {
+        try { for (let i = 0; i < sessionStorage.length; i++) { const k = sessionStorage.key(i); if (k.startsWith('miplanet-factory-action:')) return k; } } catch (_) {}
+        return null;
     };
+    const ownActionPending = () => !!pendingKey();
+    // An action of yours that was cut off (bad connection, closed tab) blocks all spending until
+    // it's confirmed. Confirm it the way the game's "Check last action" button does: send the very
+    // same action again (same key, so the game never does it twice), then forget it.
+    async function finishPendingAction() {
+        const k = pendingKey();
+        if (!k) return false;
+        let pending = null;
+        try { pending = JSON.parse(sessionStorage.getItem(k) || 'null'); } catch (_) {}
+        if (!pending || !pending.action || !pending.body || !pending.body.key) { sessionStorage.removeItem(k); return true; }
+        try {
+            await api('factory/' + pending.action + '?history=0', pending.body);
+            LOG('confirmed your last factory action (' + pending.action + ')');
+            sessionStorage.removeItem(k);
+        } catch (e) {
+            if (e.status >= 400 && e.status < 500 && e.status !== 428 && e.status !== 429) {
+                LOG('your last factory action was refused (' + e.message + '); cleared it');
+                sessionStorage.removeItem(k);
+            } else throw e;
+        }
+        return true;
+    }
+    let lastWhy = '';
+    const why = (text) => { if (text !== lastWhy) { lastWhy = text; LOG(text); } };
 
     // Best order right now: the most profit per hour among unlocked products you can pay for.
     const bestQuote = (data) => {
@@ -3490,10 +3545,12 @@ function akFactoryAuto() {
     };
 
     async function cycle() {
-        if (!csrf) return 60000;                           // no token yet: wait for the game's next request
-        if (factoryWindowOpen() || ownActionPending()) return 30000;
+        if (!token()) { why('waiting: not logged in yet'); return 15000; }
+        if (factoryWindowOpen()) { why('waiting: the factory window is open'); return 30000; }
+        if (ownActionPending()) { await finishPendingAction(); await sleep(STEP_GAP_MS); }
         let data = await api('factory?history=0');
-        if (!data || !data.opened) return MAX_SLEEP_MS;   // open your factory once in the game first
+        if (!data || !data.opened) { why('waiting: open your factory once in the game first'); return MAX_SLEEP_MS; }
+        why('running');
 
         // 1) Collect everything that's finished.
         const ready = (data.orders || []).filter((o) => o.status === 'ready').map((o) => o.id);
@@ -3516,15 +3573,18 @@ function akFactoryAuto() {
             await sleep(STEP_GAP_MS);
         }
 
-        // 3) Sleep until the next order is due.
+        // 3) Sleep until the next order is due. An order that's past its finish time but not
+        // marked ready yet (the server can be a few seconds behind): look again in 3 seconds.
         const now = (data.serverNow || Date.now());
-        const ends = (data.orders || []).filter((o) => o.status !== 'ready').map((o) => o.ends - now).filter((ms) => ms > 0);
-        return Math.min(MAX_SLEEP_MS, ends.length ? Math.min(...ends) + 2000 : MAX_SLEEP_MS);
+        const open = (data.orders || []).filter((o) => o.status !== 'ready').map((o) => o.ends - now);
+        if (open.some((ms) => ms <= 0)) return 3000;
+        return Math.min(MAX_SLEEP_MS, open.length ? Math.min(...open) + 1500 : MAX_SLEEP_MS);
     }
 
-    let timer = 0, running = false;
+    let timer = null, running = false;
+    const schedule = (ms) => { if (timer) timer.cancel(); timer = later(tick, ms); };
     async function tick() {
-        clearTimeout(timer);
+        if (timer) { timer.cancel(); timer = null; }
         if (running) return;
         running = true;
         let wait = 60000;
@@ -3533,12 +3593,17 @@ function akFactoryAuto() {
             LOG('paused:', e.message);
             wait = e.status === 429 ? 60000 : e.status === 428 ? 10 * 60000 : 2 * 60000;
         } finally { running = false; }
-        timer = setTimeout(tick, Math.max(2000, wait));
+        schedule(Math.max(2000, wait));
     }
-    // First look once the game has made a request (so the token is known).
-    const start = setInterval(() => { if (csrf) { clearInterval(start); tick(); } }, 2000);
+    // First look once you're logged in (so the token is known).
+    const start = setInterval(() => { if (token()) { clearInterval(start); tick(); } }, 2000);
     // After you close the factory window, look again soon.
-    new MutationObserver(() => { if (!factoryWindowOpen() && !running) { clearTimeout(timer); timer = setTimeout(tick, 5000); } })
+    let windowWasOpen = false;
+    new MutationObserver(() => {
+        const open = factoryWindowOpen();
+        if (windowWasOpen && !open && !running) schedule(5000);   // only when the window has just closed
+        windowWasOpen = open;
+    })
         .observe(document.body, { childList: true });
 })();
 }
