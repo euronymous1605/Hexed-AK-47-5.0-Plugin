@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         AK-47 Plugin
 // @namespace    https://miplanetgame.com/proxylab
-// @version      6.7
-// @description  Plug-in Euronymous1605. Farkle overlays, Bingo, Auto Mini Golf, Auto Bartender, auto-collect in the room you're in (mud, candy canes; click the rating number to also upvote) the Room Copier and Factory Auto in one script, with each game's buttons in the Game Hub bar.
+// @version      6.8
+// @description  Plug-in Euronymous1605. Farkle overlays, Bingo, Auto Mini Golf, Auto Bartender, auto-collect in the room you're in (mud, candy canes; click the rating number to also upvote) the Room Copier, Factory Auto and Reverse Pad in one script, with each game's buttons in the Game Hub bar.
 // @author       PrøxyLAB
 // @match        *://miplanetgame.com/*
 // @match        *://*.miplanetgame.com/*
@@ -335,7 +335,7 @@ const HX_SESSION = (gameName) => {
   };
 };
 
-window.__HEXED_AK47__ = { version: '6.7', hubBar: HX_HUBBAR };
+window.__HEXED_AK47__ = { version: '6.8', hubBar: HX_HUBBAR };
 
 // ===== 1. Farkle Numerical Overlays =====
 function akFarkle() {
@@ -3543,6 +3543,97 @@ function akFactoryAuto() {
 })();
 }
 
+// ===== 8. Reverse Pad (Edit Pad: mirror the whole pad; press again to flip it back) =====
+// Taken from Hexed 9.0.132 unchanged, apart from the console label. The button keeps Hexed's
+// id, so running both scripts still gives one button.
+function akReversePad() {
+  if (window.__akReversePad) return;
+  window.__akReversePad = true;
+  /* ======================================================================
+   * REVERSE PAD (Edit Pad): the pad as if seen in a mirror. Every item moves to its mirror place
+   * across the room's middle (the back corner), faces the other way, wall items go to the other
+   * wall. Press it again: everything is back where it was. Cancel undoes it, Save keeps it.
+   * ==================================================================== */
+  function partReversePad() {
+    const ok = () => typeof editMode !== 'undefined' && editMode && typeof furnitureLayer !== 'undefined' && typeof getEditFloorRenderedCorners === 'function';
+    const reverse = () => {
+      if (!ok()) return;
+      try {
+        if (typeof playerState !== 'undefined' && playerState.seatedOn && typeof standUpFromSeat === 'function') standUpFromSeat();
+        const items = [...furnitureLayer.querySelectorAll('.furniture')];
+        if (!items.length) return;
+        const axis = getEditFloorRenderedCorners().top.x;
+        const was = selectedFurniture;
+        if (was) was.classList.remove('selected');
+        const wallOf = (it) => typeof HOME_COLLECTION !== 'undefined' && HOME_COLLECTION[it.dataset.itemType] && HOME_COLLECTION[it.dataset.itemType].wallDrop;
+        const turns = (it) => { try { return getFurnitureRotationOrder(it).length >= 2; } catch (_) { return false; } };
+        // Things standing on something (on a dance floor, a safe, a table): the game keeps them where they
+        // stand on it (an offset from it), so that offset must be the mirrored one too, before anything is
+        // turned (turning a safe puts what's on it back on it from that offset).
+        const reoffset = () => {
+          for (const it of items) {
+            const base = it.dataset.surfaceParent && document.getElementById(it.dataset.surfaceParent);
+            if (!base) continue;
+            it.dataset.surfaceOffsetX = String((parseFloat(it.style.left) || 0) - (parseFloat(base.style.left) || 0));
+            it.dataset.surfaceOffsetY = String((parseFloat(it.style.top) || 0) - (parseFloat(base.style.top) || 0));
+          }
+        };
+        // 1. Every item to its mirror place (wall items: in step 2, the game's own turn moves them to the other wall).
+        for (const it of items) {
+          const left = parseFloat(it.style.left), top = parseFloat(it.style.top), w = parseFloat(it.style.width) || it.offsetWidth || 0;
+          if (!Number.isFinite(left)) continue;
+          if (wallOf(it) && turns(it)) continue;
+          const mount = wallOf(it) && typeof fitWallMount === 'function' ? fitWallMount(it, left, true) : null;
+          setFurniturePosition(it, mount ? mount.x : 2 * axis - left - w, mount ? mount.y : top);
+        }
+        reoffset();
+        // 2. Every item turned to its mirror view, by the game's own Rotate. (That is also how the game
+        // records an edit, and Save keeps a new place only for an item with an edit on record: so even
+        // the ones that can't turn, a dance floor, an eball, go through it, unchanged, to be recorded.)
+        // Two views: the other one; four (front-left, front-right, back-right, back-left): left and
+        // right swap, so front-left <-> front-right, back-right <-> back-left.
+        for (const it of items) {
+          let dir = 1;
+          if (turns(it) && !wallOf(it)) {
+            const order = getFurnitureRotationOrder(it), at = order.indexOf(Number(it.dataset.rotation || 0));
+            if (order.length === 4) dir = at % 2 ? -1 : 1;
+          }
+          selectedFurniture = it;
+          try { rotateSelected(dir); } catch (e) { console.warn('[AK-47 Plugin] reverse pad:', e); }
+        }
+        selectedFurniture = null;
+        reoffset();
+        for (const it of items) {
+          try { if (typeof updateAttachedItems === 'function') updateAttachedItems(it, new Set(), true); } catch (_) {}
+          try { if (typeof invalidateFurnitureGeometry === 'function') invalidateFurnitureGeometry(it); } catch (_) {}
+          if (it.classList.contains('dance-floor')) { it._danceFloorMetrics = null; try { setDanceFloorFrame(it.querySelector('.dance-floor-image'), currentDanceFloorFrame); } catch (_) {} }
+        }
+        if (typeof updateAllDepth === 'function') updateAllDepth();
+        if (typeof updateEditControls === 'function') updateEditControls();
+      } catch (e) { console.warn('[AK-47 Plugin] reverse pad:', e); }
+    };
+    // The button: in the Edit Pad bar, just before Copy (and Paste), or else before Clear furniture.
+    const place = () => {
+      const tools = document.getElementById('edit-room-tools');
+      if (!tools) return;
+      let b = document.getElementById('hexed-reverse-pad');
+      if (!b) {
+        b = document.createElement('button');
+        b.id = 'hexed-reverse-pad'; b.type = 'button'; b.textContent = 'Reverse pad';
+        b.title = 'Flip the whole pad, as in a mirror (press again to flip it back)';
+        b.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); reverse(); });
+      }
+      const btns = [...tools.querySelectorAll('button')].filter((x) => x !== b);
+      const before = btns.find((x) => /^\s*copy\b/i.test(x.textContent)) || btns.find((x) => /^\s*paste\b/i.test(x.textContent)) || document.getElementById('clear-all-edit-button');
+      if (before && before.parentElement) { if (b.nextElementSibling !== before) before.parentElement.insertBefore(b, before); }
+      else if (b.parentElement !== tools) tools.appendChild(b);
+    };
+    place();
+    setInterval(place, 1500);
+  }
+  partReversePad();
+}
+
 // Mini Golf starts now so it can read the course data from the very first shot.
 run('Mini Golf', akMiniGolf);
 const startRest = () => {
@@ -3552,6 +3643,7 @@ const startRest = () => {
   run('Rating-number quick clear', akQuickClear);
   run('Room Copier', akRoomCopier);
   run('Factory Auto', akFactoryAuto);
+  run('Reverse Pad', akReversePad);
   setTimeout(() => console.log(TAG, root.dataset.hexedRunning ? 'plugged into the Game Window.' : 'running without the Game Window (each game uses its backup on-screen button).'), 3000);
 };
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(startRest, 0), { once: true });
